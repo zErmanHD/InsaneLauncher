@@ -40,7 +40,7 @@ const lowEndDetail: Values = {
 
 const profiles = [
   { id: 'low-end', label: 'Low-end PC', mode: 'performance', draw: '50%', density: '25%',
-    hint: 'Playable on weaker PCs: lighter ray tracing, shadows and effects.', detail: lowEndDetail },
+    hint: 'Playable on weaker PCs: Series S profile, lighter ray tracing, shadows and effects.', detail: lowEndDetail },
   { id: 'max-fps', label: 'Max FPS', mode: 'performance', draw: '50%', density: '40%',
     hint: 'Highest FPS for 8 GB GPUs. Softer image.' },
   { id: 'performance', label: 'Performance', mode: 'balanced', draw: '70%', density: '50%',
@@ -170,7 +170,8 @@ export function graphicsPresets() {
     if ('detail' in profile && profile.detail) Object.assign(settings, profile.detail)
     else if (lowEndActive) for (const key of Object.keys(lowEndDetail)) settings[key] = 'default'
     for (const key of pins) delete settings[key]
-    return { ...profile, launch: fg.launch, settings }
+    const launch = profile.id === 'low-end' ? { ...fg.launch, console: 'series-s' } : fg.launch
+    return { ...profile, launch, settings }
   })
 }
 

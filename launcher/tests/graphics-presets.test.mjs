@@ -120,7 +120,9 @@ test('Low-end PC preset applies lighter RT/shadow/effect overrides and resets th
   for (const arch of ['blackwell', 'rdna3']) {
     const app = fixture(arch)
     app.packages = [{ id: 'streamline', status: 'Verified' }]
+    app.config.launch.console = 'series-x'
     app.applyGraphicsPreset('low-end')
+    assert.equal(app.config.launch.console, 'series-s')
     const low = app.writes.at(-1)
     assert.equal(low.bvh_quality, 'medium')
     assert.equal(low.rt_directional_shadows, 'low')
