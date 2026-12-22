@@ -284,6 +284,8 @@ export default {
   "Quadratic gives finer precision on small stick movements.": "La curva quadratica rende più precisi i piccoli movimenti della levetta.",
   "Adjusts right stick speed. Below 100% caps turn speed.": "Regola la velocità della levetta destra. Sotto il 100% limita la velocità di rotazione.",
   "VSync frame divider (1 = full refresh rate, 2 = half).": "Divisore VSync (1 = frequenza di aggiornamento piena, 2 = metà).",
+  "Low-end PC": "PC meno potenti",
+  "Playable on weaker PCs: lighter ray tracing, shadows and effects.": "Giocabile anche su PC meno potenti: ray tracing, ombre ed effetti alleggeriti.",
   "Max FPS": "FPS massimi",
   "Highest FPS for 8 GB GPUs. Softer image.": "FPS massimi per GPU da 8 GB. Immagine meno nitida.",
   "Smooth FPS with clean visuals.": "Gioco fluido con immagini pulite.",

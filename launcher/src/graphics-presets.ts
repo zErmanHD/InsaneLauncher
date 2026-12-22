@@ -10,7 +10,37 @@ export type GraphicsPreset = {
   settings: Values
 }
 
+// Low-end PC: cuts the heaviest ray tracing, shadow, volumetric and simulation
+// costs so 6-8 GB GPUs and older CPUs stay playable. Only this preset owns these keys.
+const lowEndDetail: Values = {
+  bvh_quality: 'medium',
+  rt_directional_shadows: 'low',
+  rt_dynamic_shadows: 'off',
+  rt_lod_light_shadows: 'off',
+  global_illumination_quality: 'medium',
+  reflection_quality: 'low',
+  mirror_quality: 'medium',
+  directional_shadow_quality: 'medium',
+  local_shadow_quality: 'medium',
+  shadow_soft_shadows: 'medium',
+  shadow_particle_shadows: 'off',
+  shadow_long_shadows: 'off',
+  volumetrics_quality: 'low',
+  volumetrics_lighting_quality: 'low',
+  volumetrics_raymarch_resolution_unclamped: 'off',
+  particle_quality: 'medium',
+  water_simulation_quality: 'medium',
+  water_surface_wave_sim_quality: 'medium',
+  hair_simulation_quality: 'medium',
+  fur_display_quality: 'medium',
+  vehicle_hd_count: '1',
+  ray_reconstruction: 'off',
+  ray_regeneration: 'off',
+}
+
 const profiles = [
+  { id: 'low-end', label: 'Low-end PC', mode: 'performance', draw: '50%', density: '35%',
+    hint: 'Playable on weaker PCs: lighter ray tracing, shadows and effects.', detail: lowEndDetail },
   { id: 'max-fps', label: 'Max FPS', mode: 'performance', draw: '50%', density: '40%',
     hint: 'Highest FPS for 8 GB GPUs. Softer image.' },
   { id: 'performance', label: 'Performance', mode: 'balanced', draw: '70%', density: '50%',
@@ -126,14 +156,19 @@ export function graphicsPresets() {
   const nvidia = isNvidiaGpu()
   const fg = smartFrameGeneration()
   const pins = presetOverrides()
+  // Leaving Low-end PC puts its detail keys back to the game's defaults; otherwise
+  // the other presets never touch them, so players' own detail tweaks are kept.
+  const lowEndActive = Object.entries(lowEndDetail).every(([key, value]) => settingValue(key) === value)
   return profiles.map(profile => {
     const settings: Values = {
       ...fg.settings,
       upscaler: nvidia ? 'dlss' : 'fsr', upscaler_mode: profile.mode,
-      texture_detail: profile.id === 'max-fps' ? '1 level down' : 'full',
+      texture_detail: profile.id === 'max-fps' || profile.id === 'low-end' ? '1 level down' : 'full',
       draw_scale: profile.draw, lod_scale: 'default',
       crowd_density: profile.density, traffic_density: profile.density,
     }
+    if ('detail' in profile && profile.detail) Object.assign(settings, profile.detail)
+    else if (lowEndActive) for (const key of Object.keys(lowEndDetail)) settings[key] = 'default'
     for (const key of pins) delete settings[key]
     return { ...profile, launch: fg.launch, settings }
   })

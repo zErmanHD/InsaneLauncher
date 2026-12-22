@@ -69,7 +69,7 @@ function drawArt(): void {
     const context = canvas.getContext('2d')
     const id = canvas.dataset.art!
     const size = canvas.width
-    const grid = id === 'max-fps' ? 11 : id === 'performance' ? 20 : size
+    const grid = id === 'low-end' ? 7 : id === 'max-fps' ? 11 : id === 'performance' ? 20 : size
     const source = document.createElement('canvas')
     source.width = source.height = grid
     const draw = source.getContext('2d', { willReadFrequently: grid < size })

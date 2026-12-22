@@ -72,7 +72,7 @@ test('all four graphics tiers preserve the console profile and personal choices 
     for (const key of ['desired_fps', 'graphics_quality_preset', 'first_person', 'resolution', ...Object.keys(personal)]) {
       assert.ok(!(key in pro), key)
     }
-    assert.equal(app.graphicsPresets().length, 4)
+    assert.equal(app.graphicsPresets().length, 5)
     for (const [id, mode, draw, density] of [
       ['max-fps', 'performance', '50%', '40%'], ['performance', 'balanced', '70%', '50%'],
       ['balanced', 'quality', '80%', '75%'], ['quality', 'quality', '100%', '100%'],
@@ -113,6 +113,52 @@ test('all four graphics tiers preserve the console profile and personal choices 
       app.undoGraphicsPreset()
       assert.equal(app.activeConsoleProfile(), 'ps5-pro')
     }
+  }
+})
+
+test('Low-end PC preset applies lighter RT/shadow/effect overrides and resets them when switching away', () => {
+  for (const arch of ['blackwell', 'rdna3']) {
+    const app = fixture(arch)
+    app.packages = [{ id: 'streamline', status: 'Verified' }]
+    app.applyGraphicsPreset('low-end')
+    const low = app.writes.at(-1)
+    assert.equal(low.bvh_quality, 'medium')
+    assert.equal(low.rt_directional_shadows, 'low')
+    assert.equal(low.rt_dynamic_shadows, 'off')
+    assert.equal(low.rt_lod_light_shadows, 'off')
+    assert.equal(low.global_illumination_quality, 'medium')
+    assert.equal(low.reflection_quality, 'low')
+    assert.equal(low.ray_reconstruction, 'off')
+    assert.equal(low.ray_regeneration, 'off')
+    assert.equal(low.texture_detail, '1 level down')
+    assert.equal(low.upscaler_mode, 'performance')
+    assert.equal(low.draw_scale, '50%')
+    assert.equal(low.crowd_density, '35%')
+    assert.equal(low.traffic_density, '35%')
+    for (const [key, value] of Object.entries(low)) {
+      const line = advanced.find(([, name]) => key === name)?.[0]
+      if (!line) {
+        assert.ok(title.includes('key: "' + key + '"'), key)
+        continue
+      }
+      if (value === 'default') continue
+      const table = line.match(/, (QUALITY|SWITCH), When::/)?.[1]
+      const choices = table ? title.split('const ' + table + ':')[1].split('];')[0] : line
+      assert.ok(choices.includes('c("' + value + '",'), key + '=' + value)
+    }
+    assert.equal(app.graphicsPresets().find(app.matchesPreset).id, 'low-end')
+
+    // Switching back to Balanced resets every Low-end detail key to default.
+    app.applyGraphicsPreset('balanced')
+    const back = app.writes.at(-1)
+    for (const key of ['bvh_quality', 'rt_directional_shadows', 'rt_dynamic_shadows', 'global_illumination_quality', 'ray_reconstruction', 'ray_regeneration']) {
+      assert.equal(back[key], 'default', key)
+    }
+    assert.equal(app.graphicsPresets().find(app.matchesPreset).id, 'balanced')
+
+    // Undo restores Low-end PC.
+    app.undoGraphicsPreset()
+    assert.equal(app.graphicsPresets().find(app.matchesPreset).id, 'low-end')
   }
 })
 
