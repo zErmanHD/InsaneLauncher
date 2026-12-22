@@ -1,0 +1,34 @@
+﻿/* Insane startup splash animation. Runs once while the launcher initializes. */
+.boot-splash.is-leaving {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.boot-splash.is-leaving .boot-splash-lockup {
+  transform: scale(1.03);
+  transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .boot-splash.is-leaving,
+  .boot-splash.is-leaving .boot-splash-lockup {
+    transition: none;
+    transform: none;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .boot-splash.is-playing .insane-splash-emblem {
+    transform-origin: center;
+    animation: insane-emblem-in 380ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+  }
+  .boot-splash.is-playing .boot-splash-word {
+    animation: boot-word-rise 280ms 110ms cubic-bezier(0.2, 0.82, 0.22, 1) backwards;
+  }
+  @keyframes insane-emblem-in {
+    from { opacity: 0; transform: scale(0.84) translateY(8px); }
+    to { opacity: 1; transform: none; }
+  }
+  @keyframes boot-word-rise {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: none; }
+  }
+}
