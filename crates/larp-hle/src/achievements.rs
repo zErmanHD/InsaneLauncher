@@ -678,6 +678,46 @@ pub fn maybe_queue_test_toast() {
     }
 }
 
+/// Plays the embedded achievement unlock chime asynchronously via Win32 `PlaySoundW`
+/// (works on native Windows and Linux/Proton without blocking the render thread).
+/// Disable with `LARP_ACHIEVEMENT_SOUND=0`.
+#[cfg(windows)]
+fn play_unlock_sound() {
+    if matches!(
+        std::env::var("LARP_ACHIEVEMENT_SOUND")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "off" | "false" | "no")
+    ) {
+        return;
+    }
+    static SOUND: &[u8] = include_bytes!("achievement_unlock.wav");
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn PlaySoundW(
+            psz_sound: *const u16,
+            hmod: *mut core::ffi::c_void,
+            fdw_sound: u32,
+        ) -> i32;
+    }
+    const SND_ASYNC: u32 = 0x0001;
+    const SND_NODEFAULT: u32 = 0x0002;
+    const SND_MEMORY: u32 = 0x0004;
+    // SAFETY: `SOUND` is a `'static` valid PCM WAV byte slice; `PlaySoundW` with
+    // `SND_MEMORY | SND_ASYNC` reads it asynchronously without blocking.
+    unsafe {
+        PlaySoundW(
+            SOUND.as_ptr().cast::<u16>(),
+            core::ptr::null_mut(),
+            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn play_unlock_sound() {}
+
 /// Returns the currently active in-game achievement unlock toast (if any).
 pub fn shown_toast() -> Option<ToastView> {
     shown_toast_at(Instant::now())
@@ -687,7 +727,11 @@ fn shown_toast_at(now: Instant) -> Option<ToastView> {
     let mut q = TOAST_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let front = q.front_mut()?;
+        let is_new = front.shown_at.is_none();
         let started = *front.shown_at.get_or_insert(now);
+        if is_new {
+            play_unlock_sound();
+        }
         let elapsed = now.saturating_duration_since(started);
         if elapsed >= TOAST_TOTAL {
             q.pop_front();
