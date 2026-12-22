@@ -133,8 +133,13 @@ test('Low-end PC preset applies lighter RT/shadow/effect overrides and resets th
     assert.equal(low.texture_detail, '1 level down')
     assert.equal(low.upscaler_mode, 'performance')
     assert.equal(low.draw_scale, '50%')
-    assert.equal(low.crowd_density, '35%')
-    assert.equal(low.traffic_density, '35%')
+    assert.equal(low.crowd_density, '25%')
+    assert.equal(low.traffic_density, '25%')
+    const densityTable = title.split('const DENSITY_SCALE:')[1].split('];')[0]
+    const drawTable = title.split('const DRAW_SCALE:')[1].split('];')[0]
+    assert.ok(drawTable.includes('c("' + low.draw_scale + '",'), 'draw_scale=' + low.draw_scale)
+    assert.ok(densityTable.includes('c("' + low.crowd_density + '",'), 'crowd_density=' + low.crowd_density)
+    assert.ok(densityTable.includes('c("' + low.traffic_density + '",'), 'traffic_density=' + low.traffic_density)
     for (const [key, value] of Object.entries(low)) {
       const line = advanced.find(([, name]) => key === name)?.[0]
       if (!line) {

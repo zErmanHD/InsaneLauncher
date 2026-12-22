@@ -39,7 +39,7 @@ const lowEndDetail: Values = {
 }
 
 const profiles = [
-  { id: 'low-end', label: 'Low-end PC', mode: 'performance', draw: '50%', density: '35%',
+  { id: 'low-end', label: 'Low-end PC', mode: 'performance', draw: '50%', density: '25%',
     hint: 'Playable on weaker PCs: lighter ray tracing, shadows and effects.', detail: lowEndDetail },
   { id: 'max-fps', label: 'Max FPS', mode: 'performance', draw: '50%', density: '40%',
     hint: 'Highest FPS for 8 GB GPUs. Softer image.' },
