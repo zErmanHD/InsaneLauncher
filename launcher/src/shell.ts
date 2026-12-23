@@ -155,7 +155,7 @@ function getTopbarSubtitle(): string {
     case 'Settings':
       // Launcher writes load at startup; only the in-game F10 menu applies changes live.
       if (state.process?.active && state.process.kind === 'play') {
-        return t('Changes here apply the next time you start the game. Press F10 in game to change settings now.')
+        return t('Changes here apply the next time you start the game. Press F10 in game to change settings now.').replace('F10', (state.values?.menu_key ?? 'f10').toUpperCase())
       }
       return state.settingsTab === 'advanced' && !state.search && !state.changedOnly
         ? t('For troubleshooting and testing. The defaults are best for most players.') : ''
@@ -948,6 +948,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'setup-review':
     case 'setup-restore':
     case 'setup-fix':
+    case 'setup-shader-folder':
     case 'setup-apply-all':
       await runSetupAction(name, triggerBtn)
       updateSystemBadge()
@@ -967,6 +968,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'saves-open':
     case 'saves-browse':
     case 'saves-import':
+    case 'saves-use':
       await runSaveAction(name, triggerBtn)
       break
     case 'previous-versions':
@@ -1150,6 +1152,7 @@ async function changeLanguage(value: string): Promise<void> {
 
 connectViews({
   renderPane,
+  changePath,
   refreshProfileControls,
   updateChrome,
   updateTopbarLiveChip,

@@ -1,6 +1,7 @@
 //! Sub-allocator for small CPU-visible VRAM (`GPU_UPLOAD`) buffers.
 //!
-//! Adapted from LMB v0.6.3. Pack small uploaded and taken buffers into shared
+//! Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later) on 2026-12-18.
+//! Pack small uploaded and taken buffers into shared
 //! 4 MiB resources instead of paying a 64 KiB allocation per buffer.
 //!
 //! - `1536 = LCM(512, 256, 16, 12, 8, 4, 2, 1)`, so every slice base offset

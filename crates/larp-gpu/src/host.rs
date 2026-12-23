@@ -25,9 +25,11 @@ use crate::heapfeed::heap_scatter_enabled as heap_scatter_on;
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod ending;
 mod hitch_detail;
 mod sweepfree;
 mod vblanks;
+mod fedscatter;
 pub(crate) mod sendprep;
 
 /// Resource states without the console's own bits (compression hints from
@@ -3368,14 +3370,37 @@ pub(crate) fn private_resident() -> u64 {
     c.pagefile as u64
 }
 
+/// What [`Host::video_memory`] last had: the budget and the use of the card's
+/// own memory, and the use of the PC's shared with it (0: not looked yet).
+static CARD_MEMORY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The first two of [`CARD_MEMORY`], with nothing asked of the driver.
+pub(crate) fn card_memory_seen() -> Option<[u64; 2]> {
+    let [budget, used, _] = CARD_MEMORY.each_ref().map(|v| v.load(Ordering::Relaxed));
+    (budget != 0).then_some([budget, used])
+}
+
 /// What the runtime does when the host GPU fails for good: report it like a
 /// crash and end the run. The console has no such state, and carrying on
 /// draws nothing at seconds per frame.
-static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
+static ON_FAILURE: OnceLock<(fn(&str), fn(&str) -> !)> = OnceLock::new();
 
-/// Sets what a host GPU failure does (the runtime's crash report).
-pub fn on_failure(report: fn(&str) -> !) {
-    let _ = ON_FAILURE.set(report);
+/// Sets what a host GPU failure does: `save` puts a line in the crash log and
+/// comes back (the last one counts), `end` prints it and ends the process.
+pub fn on_failure(save: fn(&str), end: fn(&str) -> !) {
+    let _ = ON_FAILURE.set((save, end));
+}
+
+/// The seconds the longest wait for the card under way has stood with nothing
+/// done by it, from 5 s on. Plain loads: for the crash report.
+pub fn card_wait_standing() -> Option<u64> {
+    cardwait::standing_now()
+}
+
+fn save_failure(what: &str) {
+    if let Some((save, _)) = ON_FAILURE.get() {
+        save(what);
+    }
 }
 
 /// What the runtime prints with the diagnostics report, after the GPU side's
@@ -3562,21 +3587,87 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 /// query or reading debug messages could block the failure report.
 #[cold]
 pub(crate) fn fail_without_device(what: &str) -> ! {
-    finish_failure(None, Failure { text: what.into(), reason: None, runs: &[] })
+    finish_failure(ending::claim(what), None, failure_details(what.into(), None::<String>, &[]))
+}
+
+/// For the stall watchdog ([`crate::stall`]): if no frame has begun for `s`
+/// seconds and the device is already removed, the run ends here as a host
+/// GPU failure. Without this check, a removal that happens while the
+/// relay is blocked inside the D3D12 runtime is never reported, and the
+/// title's own 30 s watchdog ends the run instead.
+pub(crate) fn fail_if_removed_in_stall(s: u64, frame: u64) {
+    // The watchdog must not create (or block on creating) the device: with
+    // no published host nothing has been submitted that could be removed.
+    let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) else { return };
+    fail_if_removed(host, &[], || stall_removal_text(s, frame));
+}
+
+fn stall_removal_text(s: u64, frame: u64) -> String {
+    format!(
+        "host GPU device removed while no frame began for {s} s (frame {frame}), submissions started {}, finished {}",
+        started(),
+        finished(),
+    )
+}
+
+/// Ends the run with `text` if the device is removed, with the lists of the
+/// flights in the line and `own`, those of a submission the caller waits
+/// for, so that the report names what the card stood in.
+fn fail_if_removed(host: &Host, own: &[&HostList], text: impl FnOnce() -> String) {
+    // SAFETY: a plain query.
+    if let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() } {
+        let text = text();
+        fail_in_flight(ending::claim(&text), host, text, Some(reason), own);
+    }
+}
+
+/// Ends the run on a failure found by a thread that waits: the flights are
+/// taken out of the line, so that their lists outlive the report. With no
+/// `reason` the card did not finish in time ([`Failure::stuck`]).
+#[cold]
+fn fail_in_flight(
+    claim: ending::Claim, host: &Host, text: String, reason: Option<windows::core::Error>, own: &[&HostList],
+) -> ! {
+    let items = take_line();
+    let flights = items.as_deref().map(flights_of).unwrap_or_default();
+    let mut runs = own.to_vec();
+    runs.extend(flight_runs(&flights));
+    let stuck = reason.is_none();
+    let line = match items {
+        Some(_) => "in the line at the failure",
+        None => "in the line at the failure (held by another thread)",
+    };
+    let flights = (line, flight_snapshot(&flights, 3));
+    finish_failure(claim, Some(host), Failure { stuck, flights, ..failure_details(text, reason, &runs) })
+}
+
+/// Everything in the line, for a run that ends: no settle goes on after it.
+/// The line is held for moments only, so it is asked for a tenth of a
+/// second; a thread that stands with it held is not waited for (`None`).
+fn take_line() -> Option<Vec<Late>> {
+    for _ in 0..20 {
+        if let Ok(mut line) = LINE.try_lock() {
+            line.settling = true;
+            return Some(std::mem::take(&mut line.line));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    None
 }
 
 /// A failed operation or a fence reading UINT64_MAX can report removal
 /// before the device query does. Prefer the device's more specific reason.
 #[cold]
 pub(crate) fn fail_hr(code: windows::core::HRESULT, what: std::fmt::Arguments) -> ! {
+    let text = what.to_string();
+    let claim = ending::claim(&text);
     // Never start or wait for device initialization from a failure handler.
     let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) else {
-        finish_failure(None, Failure { text: what.to_string(), reason: None, runs: &[] });
+        finish_failure(claim, None, failure_details(text, None::<String>, &[]));
     };
     // SAFETY: a plain query on the published device.
     let status = unsafe { host.device.GetDeviceRemovedReason() };
-    let details = generic_failure_details(what, status, code);
-    finish_failure(Some(host), details)
+    finish_failure(claim, Some(host), generic_failure_details(what, status, code))
 }
 
 fn generic_failure_details(
@@ -3596,66 +3687,21 @@ fn removal_reason(status: windows::core::Result<()>, code: windows::core::HRESUL
     })
 }
 
-// One process-wide host. Only the writer touches DRED. Keep ownership
-// through the crash callback: it writes the crash log and terminates the
-// process without returning. Unwinding must also release other reporters.
-struct DredGate {
-    owner: AtomicU32,
-    finished: AtomicBool,
-}
-
-const DRED_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
-
-impl DredGate {
-    const fn new() -> Self {
-        Self { owner: AtomicU32::new(0), finished: AtomicBool::new(false) }
-    }
-
-    fn report<T>(
-        &self, timeout: std::time::Duration, collect: impl FnOnce() -> String, finish: impl FnOnce(String) -> T,
-    ) -> T {
-        let thread = thread_id();
-        // Claim with a single atomic operation, without taking a lock on the failure path.
-        let Err(owner) = self.owner.compare_exchange(0, thread, Ordering::Relaxed, Ordering::Relaxed) else {
-            struct Writer<'a>(&'a AtomicBool);
-            impl Drop for Writer<'_> {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::Release);
-                }
-            }
-            let _writer = Writer(&self.finished);
-            let data = collect();
-            // Publish before walking other diagnostics or waiting for driver dumps.
-            tracing::error!("device removal: DRED{data}");
-            return finish(data);
-        };
-        // A failing thread may hold a lock needed by the driver's query
-        // (#2752). Never wait indefinitely or wait on our own report.
-        let start = std::time::Instant::now();
-        while !self.finished.load(Ordering::Acquire) {
-            if owner == thread {
-                return finish("; DRED already in progress on this thread".into());
-            }
-            if start.elapsed() >= timeout {
-                return finish("; timed out waiting for DRED on another thread".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        finish("; another thread handled DRED".into())
-    }
-}
-
 struct Failure<'a> {
     text: String,
     reason: Option<String>,
     // Empty when no submission is pinned.
     runs: &'a [&'a HostList],
+    /// The card did not finish in time, and the device is still there.
+    stuck: bool,
+    /// What was sent and may be what failed, said after the report.
+    flights: (&'static str, Vec<FlightReport>),
 }
 
 fn failure_details<'a>(
     text: String, reason: Option<impl std::fmt::Display>, runs: &'a [&'a HostList],
 ) -> Failure<'a> {
-    Failure { text, reason: reason.map(|r| r.to_string()), runs }
+    Failure { text, reason: reason.map(|r| r.to_string()), runs, stuck: false, flights: ("", Vec::new()) }
 }
 
 /// Query the device only on a failed signal. Keep the original runs alive
@@ -3675,32 +3721,77 @@ fn signal_result<'a, T, E: std::fmt::Display, D: std::fmt::Display>(
     }
 }
 
-fn removal_text(mut text: String, data: &str, notes: &str, reason: &str) -> String {
-    text.push_str(data);
-    text.push_str(notes);
-    // The launcher requires the reason to be the last field before debug-layer messages.
-    text.push_str(&format!("; device removed: {reason}"));
-    text
-}
-
-fn finish_failure(host: Option<&Host>, Failure { text, reason, runs }: Failure<'_>) -> ! {
-    static DRED: DredGate = DredGate::new();
-    // The run ends here: nothing is released into the failed device from
-    // now on ([`release_later`]).
-    HOST_FAILING.store(true, Ordering::Release);
-    if let (Some(host), Some(reason)) = (host, reason) {
-        DRED.report(DRED_WAIT, || host.removal_data(runs), |data| {
-            let text = removal_text(text, &data, &last_notes(runs), &reason);
-            log_removal_context();
-            report_failure(Some(host), text, true)
-        })
-    } else {
-        report_failure(host, text, false)
+/// The last place in `text` at or before `at` that lies between characters.
+fn char_floor(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
     }
+    at
 }
 
-fn report_failure(host: Option<&Host>, mut text: String, removed: bool) -> ! {
+/// `text` in pieces of `most` bytes (4 or more) at the most, none cut in a
+/// character.
+fn pieces(mut text: &str, most: usize) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let (piece, rest) = text.split_at(char_floor(text, most));
+        text = rest;
+        (!piece.is_empty()).then_some(piece)
+    })
+}
+
+/// The report of a removal, and whether `data` and `notes` were cut. The
+/// launcher reads no more than 16 KB of a line and needs the reason, which it
+/// takes from the last field before the debug layer's message.
+fn removal_text(mut text: String, data: &str, notes: &str, reason: &str) -> (String, bool) {
+    const MOST: usize = 12 << 10;
+    let mut found = format!("{data}{notes}");
+    let cut = found.len() > MOST;
+    if cut {
+        found.truncate(char_floor(&found, MOST));
+        found.push_str(" (cut, whole in the log)");
+    }
+    text.push_str(&found);
+    text.push_str(&format!("; device removed: {reason}"));
+    (text, cut)
+}
+
+/// The reason given where the device was still there and the layer removed
+/// it ([`Host::remove_device`]).
+const REMOVED_HERE: &str = "by Insane after this wait, to read what the card was doing (0x887A0005)";
+
+/// Writes the report and ends the run, on the one thread that does
+/// ([`ending::claim`]). What a stop of the driver or of the log could cost
+/// comes last: the crash log has the cause already, then gets the whole
+/// report, then the log its lists.
+fn finish_failure(claim: ending::Claim, host: Option<&Host>, failure: Failure<'_>) -> ! {
+    let Failure { mut text, mut reason, runs, stuck, flights: (what, flights) } = failure;
+    let mut saved = claim.saved;
+    let mut save = |text: &str| {
+        if text != saved {
+            save_failure(text);
+            text.clone_into(&mut saved);
+        }
+    };
+    if stuck {
+        if claim.bounded && dred_hw_on() && host.is_some_and(Host::remove_device) {
+            reason = Some(REMOVED_HERE.into());
+        } else {
+            text.push_str(missing_dred(dred_hw_on()));
+        }
+    }
+    let mut whole = None;
+    if let (Some(host), Some(reason)) = (host, &reason) {
+        let (data, notes) = (host.removal_data(runs), last_notes(runs));
+        let (report, cut) = removal_text(text, &data, &notes, reason);
+        text = report;
+        whole = cut.then(|| data + &notes);
+    }
     if let Some(host) = host {
+        if host.messages.is_some() {
+            // (Read from the runtime, so not before the rest is safe.)
+            save(&text);
+        }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
             None if host.messages.is_none() => text.push_str(
@@ -3712,26 +3803,47 @@ fn report_failure(host: Option<&Host>, mut text: String, removed: bool) -> ! {
             None => {}
         }
     }
+    save(&text);
     tracing::error!("{text}");
+    if let Some(whole) = whole {
+        // (The launcher reads no more than 16 KB of a line.)
+        for (n, piece) in pieces(&whole, 12 << 10).enumerate() {
+            tracing::error!("device removal: DRED, part {}: {piece}", n + 1);
+        }
+    }
+    if reason.is_some() {
+        log_removal_context();
+    } else if stuck {
+        tracing::error!("card wait: {}", removal_context());
+    }
     // The card driver's dump of the fault, if Aftermath is on: written by
     // a thread of the driver's, which the end of the process would cut off.
     #[cfg(feature = "aftermath")]
-    if removed {
+    if reason.is_some() {
         crate::aftermath::wait_dump();
     }
-    // vkd3d-proton marks the device removed before it writes its fault
-    // report (up to 5 s to see the loss, 1 s for the driver's report: its
-    // `device.c`, `d3d12_device_report_fault`); ending the process at once
-    // would cut the report off.
-    if removed && let Some(config) = vkd3d_reports_faults() {
-        tracing::error!("device removal: the process ends in 6 s, after vkd3d-proton's fault report (VKD3D_CONFIG={config})");
-        std::thread::sleep(std::time::Duration::from_secs(6));
+    if reason.is_some() && let Some(config) = vkd3d_reports_faults() {
+        tracing::error!(
+            "device removal: the process ends in {} s, after vkd3d-proton's fault report (VKD3D_CONFIG={config})",
+            VKD3D_REPORT.as_secs()
+        );
+        std::thread::sleep(VKD3D_REPORT);
+    }
+    // Last: the longest, and the least missed if the time runs out.
+    if !what.is_empty() {
+        say_flights(&flights, what, true);
     }
     match ON_FAILURE.get() {
-        Some(report) => report(&text),
+        Some((_, end)) => end(&text),
         None => std::process::abort(),
     }
 }
+
+/// vkd3d-proton marks the device removed before it writes its fault
+/// report (up to 5 s to see the loss, 1 s for the driver's report: its
+/// `device.c`, `d3d12_device_report_fault`); ending the process at once
+/// would cut the report off.
+const VKD3D_REPORT: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// `VKD3D_CONFIG`, if it asks vkd3d-proton for its fault report or its
 /// breadcrumbs (`fault`, `breadcrumbs`, `breadcrumbs_sync`,
@@ -3892,6 +4004,7 @@ pub fn require_gameplay_device() -> Result<(), &'static str> {
         if heap_scatter_on() {
             let _ = HEAP_SCATTER.get_or_init(|| HeapScatter::init(host));
         }
+        fedscatter::prewarm(host);
     });
     Ok(())
 }
@@ -3930,9 +4043,12 @@ impl DeviceFailure {
 fn host_for(usage: HostUse) -> Result<&'static Host, &'static str> {
     initialize_once(&HOST, || {
         crate::ownedslab::log_mode();
+        ending::prepare();
+        crate::stall::start_writer();
         let host = create(usage, select_device)?;
         if usage == HostUse::Gameplay {
             sample_shadow_ram(false);
+            crate::ram::start();
         }
         Ok(host)
     })
@@ -4844,16 +4960,33 @@ struct PipelineIds {
 }
 
 impl PipelineIds {
-    fn resolve(&self, mut lookup: impl FnMut(u64) -> Option<std::sync::Arc<str>>) -> Vec<std::sync::Arc<str>> {
-        let mut names = Vec::with_capacity(self.ids.len() + self.labels.len());
-        for &id in &self.ids {
+    /// The first `most` names.
+    fn resolve(
+        &self, most: usize, mut lookup: impl FnMut(u64) -> Option<std::sync::Arc<str>>,
+    ) -> Vec<std::sync::Arc<str>> {
+        let mut names = Vec::with_capacity((self.ids.len() + self.labels.len()).min(most));
+        for &id in self.ids.iter().take(most) {
             names.push(lookup(id).unwrap_or_else(|| "unavailable".into()));
         }
-        for &(at, label) in &self.labels {
+        // (In the order of their places, each counted with those before it.)
+        for &(at, label) in self.labels.iter().filter(|&&(at, _)| at < most) {
             names.insert(at, label.into());
         }
+        names.truncate(most);
         names
     }
+}
+
+/// Pipelines of a list, and lists of a submission, that a report names.
+const PIPELINES_NAMED: usize = 48;
+const LISTS_NAMED: usize = 64;
+
+/// The first [`PIPELINES_NAMED`] pipelines of a list, and how many it has:
+/// no more is copied while its lock is held.
+#[derive(Debug, PartialEq)]
+struct Names {
+    first: Vec<std::sync::Arc<str>>,
+    all: usize,
 }
 
 impl Recording {
@@ -4877,10 +5010,15 @@ impl Recording {
         }
     }
 
-    fn try_pipelines(&self) -> Option<Vec<std::sync::Arc<str>>> {
+    fn try_pipelines(&self) -> Option<Names> {
         match self {
-            Self::Single(record) => try_snapshot(record, |r| r.pipelines.resolve(crate::pipeline::pipeline_name)),
-            Self::Split(record) => try_snapshot(&record.pipelines, Clone::clone),
+            Self::Single(record) => try_snapshot(record, |r| {
+                let p = &r.pipelines;
+                Names { first: p.resolve(PIPELINES_NAMED, crate::pipeline::pipeline_name), all: p.ids.len() + p.labels.len() }
+            }),
+            Self::Split(record) => try_snapshot(&record.pipelines, |p| {
+                Names { first: p[..p.len().min(PIPELINES_NAMED)].to_vec(), all: p.len() }
+            }),
         }
     }
 }
@@ -4913,7 +5051,7 @@ impl HostListSession<'_> {
 
     fn pipelines(&self) -> Vec<std::sync::Arc<str>> {
         match self {
-            Self::Single(r) => r.pipelines.resolve(crate::pipeline::pipeline_name),
+            Self::Single(r) => r.pipelines.resolve(usize::MAX, crate::pipeline::pipeline_name),
             Self::Split(r) => r.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
@@ -4951,18 +5089,23 @@ mod recording_tests {
             let HostListSession::Single(r) = session else { panic!() };
             let ids = [crate::pipeline::pipeline_id(&a), crate::pipeline::pipeline_id(&b)];
             assert_eq!(r.pipelines.ids, ids);
-            let resolved = r.pipelines.resolve(|id| (id == ids[0]).then(|| a.clone()));
+            let lookup = |id: u64| (id == ids[0]).then(|| a.clone());
+            let resolved = r.pipelines.resolve(usize::MAX, lookup);
+            for most in 0..=4 {
+                assert_eq!(r.pipelines.resolve(most, lookup), resolved[..most]);
+            }
             assert!(Arc::ptr_eq(&resolved[0], &a));
             assert_eq!(resolved.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
                 ["[vertex abc]", "[layer: first]", "[layer: second]", "unavailable"]);
         }
         // These synthetic names never entered the retained PSO index.
         let report = record.try_pipelines().unwrap();
-        assert_eq!(&*report[0], "unavailable");
-        assert_eq!(&*report[3], "unavailable");
+        assert_eq!(report.all, 4);
+        assert_eq!(&*report.first[0], "unavailable");
+        assert_eq!(&*report.first[3], "unavailable");
         record.session().clear_pipelines();
-        assert!(record.try_pipelines().unwrap().is_empty());
-        assert_eq!(&*report[1], "[layer: first]");
+        assert_eq!(record.try_pipelines().unwrap().all, 0);
+        assert_eq!(&*report.first[1], "[layer: first]");
         assert_eq!(Arc::strong_count(&a), 1);
     }
 
@@ -4979,13 +5122,20 @@ mod recording_tests {
         {
             let _deferred = record.deferred();
             let report = record.try_pipelines().unwrap();
-            assert_eq!(report.len(), 2);
-            assert!(Arc::ptr_eq(&report[0], &name));
-            assert_eq!(report, record.session().pipelines());
+            assert_eq!(report.all, 2);
+            assert!(Arc::ptr_eq(&report.first[0], &name));
+            assert_eq!(report.first, record.session().pipelines());
         }
         record.session().clear_pipelines();
         assert_eq!(Arc::strong_count(&name), 1);
-        assert!(record.try_pipelines().unwrap().is_empty());
+        for _ in 0..PIPELINES_NAMED + 3 {
+            record.session().used_pipeline(&name);
+        }
+        let report = record.try_pipelines().unwrap();
+        assert_eq!((report.first.len(), report.all), (PIPELINES_NAMED, PIPELINES_NAMED + 3));
+        assert!(describe_pipelines(Some(&report)).ends_with(" and 3 more"));
+        record.session().clear_pipelines();
+        assert_eq!(record.try_pipelines().unwrap().all, 0);
     }
 
     #[test]
@@ -5015,7 +5165,7 @@ mod recording_tests {
             session.clear_pipelines();
             drop(session);
             assert!(!record.deferred().ends_at_write);
-            assert!(record.try_pipelines().unwrap().is_empty());
+            assert_eq!(record.try_pipelines().unwrap().all, 0);
         }
     }
 }
@@ -6312,19 +6462,38 @@ fn record_twin_copy(
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("LARP_D3D12_DRED")
-            .is_some_and(|v| !v.to_string_lossy().trim().eq_ignore_ascii_case("hw"))
+    dred_mode() == DredMode::Full
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DredMode {
+    Off,
+    Hardware,
+    Full,
+}
+
+fn dred_mode() -> DredMode {
+    static MODE: OnceLock<DredMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var_os("LARP_D3D12_DRED");
+        dred_mode_of(value.as_deref().map(|v| v.to_string_lossy()).as_deref())
     })
+}
+
+/// `0` or `off` keeps it off, also where a launcher would have set it.
+fn dred_mode_of(value: Option<&str>) -> DredMode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "off") => DredMode::Off,
+        Some("hw") => DredMode::Hardware,
+        Some(_) => DredMode::Full,
+    }
 }
 
 /// Hardware DRED (auto-breadcrumbs + page-fault allocation data + resource
 /// names) without disabling `fold_barriers` / `can_park` or emitting markers:
 /// enabled by either `LARP_D3D12_DRED=1` or `LARP_D3D12_DRED=hw`.
 pub(crate) fn dred_hw_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    dred_mode() != DredMode::Off
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -6669,6 +6838,8 @@ struct FedSnapshots {
     zeros: Option<&'static ID3D12Resource>,
     // One reference per destination, acquired only at submission.
     destinations: Vec<ID3D12Resource>,
+    // The copies as a dispatch reads them, made only at submission.
+    table: Option<fedscatter::Table>,
 }
 
 #[derive(Clone, Copy)]
@@ -6681,28 +6852,104 @@ struct FedSnapshot {
     pad_len: u32,
 }
 
+/// `LARP_SNAPSHOT_WIPE=0` pads each fed snapshot on its own, as before.
+fn snapshot_wipe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_SNAPSHOT_WIPE").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Fewer padded snapshots than this in a batch keep their own zero copies:
+/// a wipe costs at least one copy and a barrier.
+const SNAPSHOT_WIPE_LEAST: usize = 4;
+
+/// The byte range of each slab that `copies` fill, tails included. Slots are
+/// handed out in order, so it holds this batch's slots and nothing older.
+fn snapshot_spans(copies: &[FedSnapshot]) -> smallvec::SmallVec<[(u32, u64, u64); 4]> {
+    let mut spans = smallvec::SmallVec::<[(u32, u64, u64); 4]>::new();
+    for copy in copies {
+        let from = u64::from(copy.dst_offset);
+        let to = from + u64::from(copy.copy_len) + u64::from(copy.pad_len);
+        match spans.iter_mut().rev().find(|s| s.0 == copy.slab_idx) {
+            Some(span) => {
+                span.1 = span.1.min(from);
+                span.2 = span.2.max(to);
+            }
+            None => spans.push((copy.slab_idx, from, to)),
+        }
+    }
+    spans
+}
+
 impl FedSnapshots {
     fn record(&self, list: &ID3D12GraphicsCommandList7) {
-        crate::barriers::fed_snapshots(list, self.sources.iter().map(|s| &s.buffer), &self.destinations, || {
-            for copy in &self.copies {
-                let dst = &self.destinations[copy.slab_idx as usize];
-                let at = u64::from(copy.dst_offset);
-                let len = u64::from(copy.copy_len);
-                // SAFETY: prelude_card_snapshot checked both ranges and the
-                // static zero source. Slots are disjoint. The list retains
-                // both slabs and source shadows until the flight lands.
-                unsafe {
-                    if len != 0 {
-                        let src = &self.sources[copy.src_idx as usize].buffer;
-                        list.CopyBufferRegion(dst, at, src, copy.src_offset, len);
-                    }
-                    if copy.pad_len != 0 {
-                        let zeros = self.zeros.expect("validated zero source");
-                        list.CopyBufferRegion(dst, at + len, zeros, 0, u64::from(copy.pad_len));
-                    }
+        use crate::barriers::Capture;
+        let sources = self.sources.iter().map(|s| &s.buffer);
+        if let Some(table) = &self.table {
+            crate::barriers::fed_snapshots(list, Capture::Dispatch, sources, &self.destinations, || table.record(list, self));
+            return;
+        }
+        crate::barriers::fed_snapshots(list, Capture::Copy, sources, &self.destinations, || {
+            let zeros = || self.zeros.expect("validated zero source");
+            capture_steps(&self.copies, snapshot_wipe_on() && wipes(&self.copies), |step| match step {
+                // SAFETY: the bytes lie in slots of this batch, and the
+                // static zero source holds `ZEROS_COPY_LEN` bytes, the most
+                // a step or a checked tail has. The list retains the slabs.
+                SnapshotStep::Zero { slab, at, len } => unsafe {
+                    list.CopyBufferRegion(&self.destinations[slab as usize], at, zeros(), 0, len);
+                },
+                SnapshotStep::Order(spans) => {
+                    crate::barriers::copies_again(list, spans.iter().map(|s| &self.destinations[s.0 as usize]));
                 }
-            }
+                // SAFETY: prelude_card_snapshot checked both ranges. Slots
+                // are disjoint. The list retains both slabs and source
+                // shadows until the flight lands.
+                SnapshotStep::Payload(copy) => unsafe {
+                    let src = &self.sources[copy.src_idx as usize].buffer;
+                    let dst = &self.destinations[copy.slab_idx as usize];
+                    list.CopyBufferRegion(dst, u64::from(copy.dst_offset), src, copy.src_offset, u64::from(copy.copy_len));
+                },
+            });
         });
+    }
+}
+
+/// Whether zeroing the slabs' spans once pays for `copies`. Nearly every
+/// snapshot has a zero tail, thousands a frame: it saves one more copy a tail.
+fn wipes(copies: &[FedSnapshot]) -> bool {
+    copies.iter().filter(|c| c.pad_len != 0).nth(SNAPSHOT_WIPE_LEAST - 1).is_some()
+}
+
+/// A command of a batch filled by copies.
+enum SnapshotStep<'a> {
+    Zero { slab: u32, at: u64, len: u64 },
+    /// What follows writes over the zeros of these spans.
+    Order(&'a [(u32, u64, u64)]),
+    Payload(&'a FedSnapshot),
+}
+
+/// The commands that fill the slots of `copies`, in order. The bytes the slots
+/// end up with are the same with `wipe` and without.
+fn capture_steps(copies: &[FedSnapshot], wipe: bool, mut record: impl FnMut(SnapshotStep)) {
+    if wipe {
+        let spans = snapshot_spans(copies);
+        for &(slab, from, to) in &spans {
+            let mut at = from;
+            while at < to {
+                let len = (to - at).min(ZEROS_COPY_LEN);
+                record(SnapshotStep::Zero { slab, at, len });
+                at += len;
+            }
+        }
+        record(SnapshotStep::Order(&spans));
+    }
+    for copy in copies {
+        if copy.copy_len != 0 {
+            record(SnapshotStep::Payload(copy));
+        }
+        if copy.pad_len != 0 && !wipe {
+            let at = u64::from(copy.dst_offset) + u64::from(copy.copy_len);
+            record(SnapshotStep::Zero { slab: copy.slab_idx, at, len: u64::from(copy.pad_len) });
+        }
     }
 }
 
@@ -6751,6 +6998,9 @@ impl Recording {
     }
 }
 
+/// Bytes in [`zeros_copy_source`].
+const ZEROS_COPY_LEN: u64 = 0x1_0000;
+
 /// A shared 64 KiB zero-filled upload buffer used by `HostList::card_srv_padded`
 /// to zero-pad truncated promoted constant-offset root SRVs without touching
 /// `shadow.rs`.
@@ -6758,7 +7008,7 @@ fn zeros_copy_source(host: &Host) -> Option<&'static ID3D12Resource> {
     static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
     ZEROS
         .get_or_init(|| {
-            const LEN: u64 = 0x1_0000;
+            const LEN: u64 = ZEROS_COPY_LEN;
             let (buffer, data) = host.upload_buffer(Pool::Bind, LEN)?;
             name(&buffer, || "promoted root SRV zero-pad source".into());
             // SAFETY: upload buffer mapped for `LEN` bytes, zero-initialized once.
@@ -6930,7 +7180,7 @@ impl<T> Surplus<T> {
     }
 }
 
-/// Set once the run ends on a host failure ([`finish_failure`]): a removed
+/// Set once the run ends on a host failure ([`ending::claim`]): a removed
 /// or hung device. The process is about to end, and a release into that
 /// device gains nothing and may not come back, so from then on what was to
 /// be released is left alone.
@@ -9291,6 +9541,22 @@ impl CardCompares {
 }
 
 #[cfg(test)]
+mod test_wait_tests {
+    use super::finished_for_test;
+
+    #[test]
+    fn a_test_waits_for_its_own_fence() {
+        assert!(!finished_for_test(6, 7) && finished_for_test(7, 7) && finished_for_test(u64::MAX - 1, 7));
+    }
+
+    #[test]
+    #[should_panic(expected = "the device was removed")]
+    fn a_removed_device_never_counts_as_done() {
+        finished_for_test(u64::MAX, 7);
+    }
+}
+
+#[cfg(test)]
 mod card_compare_tests;
 
 /// What made a copy or fill step (`Step::Copy`, `Step::Fill`), for the
@@ -9368,6 +9634,39 @@ enum Step {
     /// behind the flights ([`plan_card_order`]).
     Exact(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
 }
+
+/// A successful signal behind a set of host lists on their actual execution queue.
+#[derive(Clone, Copy)]
+pub(crate) struct QueueFence {
+    pub(crate) queue: usize,
+    pub(crate) value: u64,
+}
+
+impl QueueFence {
+    pub(crate) fn reached(self, completed: impl FnOnce(usize) -> u64) -> bool {
+        let done = completed(self.queue);
+        // D3D12 reports UINT64_MAX on device removal.
+        done != u64::MAX && done >= self.value
+    }
+
+    pub(crate) fn is_complete(self) -> bool {
+        self.reached(capture_completed)
+    }
+}
+
+/// Whether the card is done with a test's lists. It panics where the device is gone: nothing they
+/// were to write is there, and nothing they use may be let go as if they had run.
+#[cfg(test)]
+fn finished_for_test(completed: u64, fence: u64) -> bool {
+    assert_ne!(completed, u64::MAX, "the device was removed under a test's lists");
+    completed >= fence
+}
+
+pub(crate) fn capture_completed(queue: usize) -> u64 {
+    host().map_or(0, |h| h.completed_fence(queue))
+}
+
+type AfterSignal = Box<dyn FnOnce(QueueFence) + Send>;
 
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
@@ -9448,6 +9747,8 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
+    /// Work owed once the submission's fence value is known ([`HostList::after_signal`]).
+    after_signal: Vec<AfterSignal>,
 }
 
 /// Batched handle for deferring multiple buffer refreshes / owned holds under one
@@ -9594,7 +9895,9 @@ impl Deferred {
             #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
+            after_signal,
         } = self;
+        after_signal.clear();
         copies.reuse();
         gpu_writes.reuse();
         uploads.reuse();
@@ -12370,19 +12673,14 @@ fn relay_worker() {
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
                 let Some(n) = landable(&fences, completed) else {
-                    // Keep all detached lists alive, but never hold LINE during
-                    // a driver query, a wait for another reporter, or logging.
-                    line.settling = true;
-                    let items = std::mem::take(&mut line.line);
+                    // Never hold LINE during a driver query, a wait for the
+                    // thread that reports, or logging.
                     drop(line);
-                    let flights = flights_of(&items);
-                    let runs = flight_runs(&flights);
+                    let text = format!("device removed while checking relay fences ({completed:?})");
+                    let claim = ending::claim(&text);
                     // SAFETY: a plain query. MAX alone already proves removal.
                     let status = unsafe { host.device.GetDeviceRemovedReason() };
-                    let reason = removal_reason(status, DXGI_ERROR_DEVICE_REMOVED);
-                    let text = format!("device removed while checking relay fences ({completed:?})");
-                    say_flights(&flight_snapshot(&flights, 3), "checking relay fences at the removal", true);
-                    finish_failure(Some(host), failure_details(text, reason, &runs));
+                    fail_in_flight(claim, host, text, removal_reason(status, DXGI_ERROR_DEVICE_REMOVED), &[]);
                 };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -12407,7 +12705,7 @@ fn relay_worker() {
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
+                        wait_card(event, cardwait::Awaited { what: "the relay", queue, value: Some(target) });
                     })
                 };
                 if waited.is_err() {
@@ -14299,11 +14597,19 @@ impl Host {
     /// (`crate::texevents::hold`); then the held slots whose texture's
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
-    fn texture_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
+    fn texture_send(
+        &self,
+        number: u64,
+        mut coalesce: Option<&mut PreludeSends>,
+        laps: Option<&mut hitch_detail::SendLaps>,
+    ) {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number, coalesce.as_deref_mut());
+        if let Some(laps) = laps {
+            laps.mark(hitch_detail::SendPart::Mips);
+        }
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained, coalesce);
         }
@@ -15573,7 +15879,7 @@ impl Host {
                 self.card_mark(crate::queues::GRAPHICS, ClockMark::Private(fence.clone(), sent));
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a mip level read back");
+                wait_card(event, cardwait::Awaited::own_fence("a mip level read back"));
                 Ok(())
             })
         };
@@ -15738,7 +16044,7 @@ impl Host {
                 self.card_mark(crate::queues::GRAPHICS, ClockMark::Private(fence.clone(), sent));
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                wait_card(event, "card copies fetched");
+                wait_card(event, cardwait::Awaited::own_fence("card copies fetched"));
                 drop(waiting);
                 Ok(after)
             })()
@@ -15964,13 +16270,14 @@ impl Host {
                     // not known here, so all are named. (With the fault
                     // report on, fences stay blocked and the wait for the
                     // first unfinished flight names it, [`wait_card`].)
-                    say_flights(&flight_snapshot(&flights, 3), "landing at the removal", true);
                     let runs = flight_runs(&flights);
                     let text = format!(
                         "host GPU device removed after {} submissions sent ahead of {} lists",
                         flights.len(), runs.len()
                     );
-                    finish_failure(Some(self), failure_details(text, Some(reason), &runs));
+                    let claim = ending::claim(&text);
+                    let flights = ("landing at the removal", flight_snapshot(&flights, 3));
+                    finish_failure(claim, Some(self), Failure { flights, ..failure_details(text, Some(reason), &runs) });
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
@@ -16161,7 +16468,8 @@ impl Host {
                     self.card_sent_at(crate::queues::GRAPHICS, value);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    let what = "a submission waited for at once";
+                    wait_card(self.event, cardwait::Awaited { what, queue: crate::queues::GRAPHICS, value: Some(value) });
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -16621,6 +16929,21 @@ impl Host {
         }
         crate::queues::waited(crate::queues::COMPUTE, crate::queues::WHY_FETCH);
         crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_FETCH);
+    }
+
+    /// Submits `runs` to the graphics queue and waits until the card is done with them.
+    #[cfg(test)]
+    pub(crate) fn wait_for_test(&self, runs: &[&HostList]) {
+        let (submitted, sent) = self.submit(runs, true, false, crate::queues::GRAPHICS, [0; 2], false, None).expect("test submission");
+        drop(submitted);
+        let started = std::time::Instant::now();
+        while !finished_for_test(self.completed_fence(sent.queue), sent.fence) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "the card did not finish a test's lists");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Else what other tests of the process retire would wait for it for good.
+        FINISHED.fetch_max(sent.number, Ordering::AcqRel);
+        bury(sent.number);
     }
 
     /// The device removal sentinel (u64::MAX) is not a completed flight.
@@ -17287,6 +17610,7 @@ impl Host {
             settled += settling.elapsed();
         }
         let refreshed = detail.map(|_| (std::time::Instant::now(), settled));
+        let mut laps = refreshed.map(|(at, _)| hitch_detail::SendLaps::new(at));
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         // Flush alias-pool tile mappings first in case any texture target is
@@ -17296,9 +17620,18 @@ impl Host {
         if copy_batch.needs_tiles_wait && self.tiles_after_copies() {
             copy_batch.publish(self, this_submission);
         }
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::CopyQueue);
+        }
         crate::poolheap::send(self);
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::Tiles);
+        }
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission, prelude_sends.as_mut());
+        self.texture_send(this_submission, prelude_sends.as_mut(), laps.as_mut());
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::Textures);
+        }
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -17341,12 +17674,18 @@ impl Host {
         crate::bufobj::check::sweep();
         #[cfg(feature = "diagnostics")]
         crate::shadow::object_check_sweep();
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::Objects);
+        }
         // Take the pieces and their mappings alongside the other late uploads.
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
         if crate::ownedslab::zeros_waiting() {
             self.flush_slab_zeros(this_submission, &mut copy_batch, prelude_sends.as_mut());
         }
         self.pieces_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::Pieces);
+        }
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
@@ -17357,6 +17696,9 @@ impl Host {
         // submission's lists run behind both the scatter and copy queues.
         if crate::heapfeed::queued() {
             self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch, HeapDrain::Final);
+        }
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::Buffers);
         }
         copy_batch.flush(self, this_submission);
         // The last drain is taken: the uploads recorded for this call go to
@@ -17374,6 +17716,9 @@ impl Host {
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
         self.signal_copies();
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::CopyQueue);
+        }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -17381,6 +17726,9 @@ impl Host {
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::Tiles);
+        }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs, &copies.writes);
         copies.reset();
@@ -17388,6 +17736,9 @@ impl Host {
         let card = self.card_before(
             &mut submitted, queue, &back, card_copies, flown, tail.as_ref(), prelude_sends.as_mut(),
         );
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::Card);
+        }
         if let Some(tail) = tail {
             tail.close(this_submission, &mut lists);
         }
@@ -17408,6 +17759,9 @@ impl Host {
         let prepared = std::time::Instant::now();
         if let (Some(t), Some(initial), Some(refreshed)) = (detail, setup_done, refreshed) {
             t.preparation(started, initial, refreshed, prepared, late);
+        }
+        if let (Some(t), Some(laps)) = (detail, laps) {
+            t.send_parts(laps.finish(prepared));
         }
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -17501,14 +17855,26 @@ impl Host {
             ends.clear();
             SUBMIT_ENDS.set(ends);
             crate::submitzones::to(crate::submitzones::Place::After);
+            let claim = std::cell::Cell::new(None);
             let (marks, fence) = signal_result(
                 signalled,
-                // SAFETY: a plain query on the device that submitted these runs.
-                |e| removal_reason(unsafe { self.device.GetDeviceRemovedReason() }, e.code()),
+                |e| {
+                    claim.set(Some(ending::claim(&format!("a submission could not be followed by a signal ({e})"))));
+                    // SAFETY: a plain query on the device that submitted these runs.
+                    removal_reason(unsafe { self.device.GetDeviceRemovedReason() }, e.code())
+                },
                 runs,
-                |details| finish_failure(Some(self), details),
+                |details| finish_failure(claim.take().expect("claimed with the status"), Some(self), details),
             );
             self.card_sent_at(queue, fence);
+            if cfg!(test) || crate::rrraw::ever_armed() {
+                for list in runs {
+                    let work = std::mem::take(&mut list.deferred().after_signal);
+                    for done in work {
+                        done(QueueFence { queue, value: fence });
+                    }
+                }
+            }
             let (mark, marks) = submission_marks(&marks, fence, split_prelude);
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish(mark);
@@ -17605,25 +17971,39 @@ impl Host {
                         working(false);
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                         let _noted = crate::stall::doing(crate::stall::Doing::CardWait, this_submission);
+                        // (With timing on each group is one of `runs`.)
+                        #[cfg(feature = "diagnostics")]
+                        let held = if timing() { &runs[i..=i] } else { runs };
+                        #[cfg(not(feature = "diagnostics"))]
+                        let held = runs;
                         let on_slow = || {
                             #[cfg(feature = "diagnostics")]
                             {
-                                let held = if timing() { &runs[i..=i] } else { &runs[..] };
-                                tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
+                                let mut lines = vec![format!("host submission: {this_submission} not finished after 5 s; its {} lists follow", held.len())];
                                 for (n, run) in held.iter().enumerate() {
-                                    let pipelines = run.record.session().pipelines();
-                                    let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
-                                    tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
+                                    let pipelines = describe_pipelines(run.record.try_pipelines().as_ref());
+                                    let Some(notes) = try_snapshot(&run.notes, |notes| notes.iter().map(|n| n.0.clone()).collect::<Vec<_>>())
+                                    else {
+                                        lines.push(format!("  unfinished list {n}: notes unavailable, pipelines {pipelines}"));
+                                        continue;
+                                    };
+                                    lines.push(format!("  unfinished list {n}: {} commands, pipelines {pipelines}", notes.len()));
                                     // (all of them: the one the card stopped in may be the
                                     // list's first, as vkd3d-proton's breadcrumbs showed)
                                     for note in notes.iter().take(400) {
-                                        tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                                        lines.push(format!("  unfinished list {n} command: {}", note.chars().take(6000).collect::<String>()));
                                     }
                                 }
+                                crate::stall::later(move || lines.iter().for_each(|line| tracing::warn!("{line}")));
                             }
                         };
                         if cardwait::mode() != cardwait::Mode::Off {
-                            cardwait::wait(self.event, "a synchronous submission", on_slow);
+                            let awaited = cardwait::Awaited {
+                                what: "a synchronous submission",
+                                queue: crate::queues::GRAPHICS,
+                                value: Some(self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire)),
+                            };
+                            cardwait::wait(self.event, awaited, held, on_slow);
                         } else {
                             #[cfg(feature = "diagnostics")]
                             if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
@@ -17712,12 +18092,19 @@ impl Host {
         if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
-            for (n, run) in runs.iter().enumerate() {
-                let pipelines = describe_pipelines(run.record.try_pipelines().as_deref());
-                tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines}", runs.len());
-            }
             let text = format!("host GPU device removed after a submission of {} lists", runs.len());
-            finish_failure(Some(self), failure_details(text, Some(reason), runs));
+            let claim = ending::claim(&text);
+            let lists = runs.iter().enumerate().map(|(n, run)| ListReport {
+                index: n, order: n,
+                pipelines: run.record.try_pipelines(),
+                #[cfg(feature = "diagnostics")]
+                notes: None,
+            });
+            let queue = crate::queues::GRAPHICS;
+            let fence = self.signalled[queue].load(Ordering::Acquire);
+            let sent = FlightReport { number: this_submission, queue, fence, total: runs.len(), lists: lists.collect() };
+            let flights = ("the submission at the removal", vec![sent]);
+            finish_failure(claim, Some(self), Failure { flights, ..failure_details(text, Some(reason), runs) });
         }
         submitting(3, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Back);
@@ -17781,6 +18168,23 @@ impl Host {
         bury(this_submission);
         working(was_working);
         None
+    }
+
+    /// Removes the device, where its removed data can be read then. The
+    /// runtime gives none before a removal, and a card that waits for ever
+    /// (two queues each behind the other) is never removed by the system.
+    /// Only for a run that ends either way, and with its end certain
+    /// ([`ending::Claim::bounded`]): a driver that stands may not come back
+    /// from it.
+    fn remove_device(&self) -> bool {
+        if self.device.cast::<ID3D12DeviceRemovedExtendedData1>().is_err() {
+            return false;
+        }
+        let Ok(device) = self.device.cast::<ID3D12Device5>() else { return false };
+        // SAFETY: the run ends here; every thread that uses the device
+        // sees it removed, as after a removal by the system.
+        unsafe { device.RemoveDevice() };
+        true
     }
 
     /// With `LARP_D3D12_DRED`: the faulting address and the allocations
@@ -18901,6 +19305,48 @@ impl HostList {
         })
     }
 
+    /// The layout a pass of the layer's finds subresource 0 of `copy` in, right behind a program of
+    /// the title's on this list that has it bound as `bound`. None where nothing on this list tells.
+    ///
+    /// The lists of a frame are translated in any order and on several threads, so what other
+    /// lists said last tells nothing about the point of the frame this one runs at. This list's own
+    /// last barrier does. Where it has none, the binding does: D3D12 lets a program read a texture
+    /// only in a layout that holds shader reads, and write it only in one that holds writes. Of the
+    /// layouts the title's barriers can leave a texture in, those are the common and the generic
+    /// read layouts, which all hold copies from it too, and the one for unordered access
+    /// (`crate::barriers` tests `a_title_texture_a_program_reads_may_be_copied_from`).
+    pub(crate) fn layout_behind(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        bound: crate::rrraw::Binding,
+    ) -> Option<u32> {
+        let own = self.has_dirty(DIRTY_ENTRIES).then(|| {
+            self.record.session().entries(|entries| {
+                entries.iter().rev()
+                    .find(|(held, sub, _)| {
+                        std::sync::Arc::ptr_eq(held, copy)
+                            && crate::barriers::subresource_in_range(copy.shape(), *sub, 0)
+                    })
+                    .map(|&(_, _, layout)| layout)
+            })
+        });
+        own.flatten().or(match bound {
+            crate::rrraw::Binding::Read => Some(crate::barriers::LAYOUT_GENERIC_READ),
+            crate::rrraw::Binding::Write => Some(crate::barriers::LAYOUT_UNORDERED_ACCESS),
+            crate::rrraw::Binding::None => None,
+        })
+    }
+
+    /// Work done once the list was submitted and the fence value behind it is known.
+    pub(crate) fn after_signal(&self, work: impl FnOnce(QueueFence) + Send + 'static) {
+        self.deferred().after_signal.push(Box::new(work));
+    }
+
+    #[inline]
+    pub(crate) fn mark_work(&self) {
+        self.note_gpu_work();
+    }
+
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
     /// is about to be used in this list in a way that needs legacy state
     /// `wanted`: moved there from the state the list has it in, its resting
@@ -19144,7 +19590,7 @@ impl HostList {
         if !self.has_dirty(DIRTY_CARD_FILLS) {
             return None;
         }
-        let (batch, slots) = self.record.session().prelude_constants(|c| {
+        let (mut batch, slots) = self.record.session().prelude_constants(|c| {
             if c.pending.copies.is_empty() {
                 return None;
             }
@@ -19157,6 +19603,7 @@ impl HostList {
         for source in &batch.sources {
             self.hold_copy(source);
         }
+        batch.table = fedscatter::table(self, &batch.copies);
         for (shadow, address, len, _) in slots.into_keys() {
             if len != 0 {
                 let from = address as usize;
@@ -20997,13 +21444,17 @@ struct FlightReport {
 struct ListReport {
     index: usize,
     order: usize,
-    pipelines: Option<Vec<std::sync::Arc<str>>>,
+    pipelines: Option<Names>,
     #[cfg(feature = "diagnostics")]
     notes: Option<(usize, Vec<String>)>,
 }
 
-fn describe_pipelines(pipelines: Option<&[std::sync::Arc<str>]>) -> String {
-    pipelines.map_or_else(|| "unavailable".into(), |p| format!("{p:?}"))
+fn describe_pipelines(pipelines: Option<&Names>) -> String {
+    match pipelines {
+        None => "unavailable".into(),
+        Some(p) if p.all > p.first.len() => format!("{:?} and {} more", p.first, p.all - p.first.len()),
+        Some(p) => format!("{:?}", p.first),
+    }
 }
 
 fn line_snapshot(noted: usize) -> Option<Vec<FlightReport>> {
@@ -21017,8 +21468,8 @@ fn flight_snapshot(flights: &[&Flight], noted: usize) -> Vec<FlightReport> {
     for (i, f) in flights.iter().enumerate() {
         #[cfg(not(feature = "diagnostics"))]
         let _ = (i, noted);
-        let mut lists = Vec::with_capacity(f.order.len());
-        for (order, &index) in f.order.iter().enumerate() {
+        let mut lists = Vec::with_capacity(f.order.len().min(LISTS_NAMED));
+        for (order, &index) in f.order.iter().enumerate().take(LISTS_NAMED) {
             let Some(list) = f.lists.get(index).map(crate::list::Detached::host) else { continue };
             lists.push(ListReport {
                 index, order,
@@ -21043,10 +21494,14 @@ fn say_flights(flights: &[FlightReport], what: &str, error: bool) {
     }
     let numbers: Vec<u64> = flights.iter().map(|f| f.number).collect();
     say!("{what}: {} flights, oldest first (the order they land in): submissions {numbers:?}", flights.len());
+    // (The ones after these had not begun, or not long before.)
+    let mut left = LISTS_NAMED;
     for f in flights {
         for list in &f.lists {
+            let Some(less) = left.checked_sub(1) else { return };
+            left = less;
             let n = list.index;
-            let pipelines = describe_pipelines(list.pipelines.as_deref());
+            let pipelines = describe_pipelines(list.pipelines.as_ref());
             #[cfg(feature = "diagnostics")]
             let count = list.notes.as_ref().map_or_else(|| "notes unavailable, ".into(), |(n, _)| format!("{n} commands noted, "));
             #[cfg(not(feature = "diagnostics"))]
@@ -21073,14 +21528,14 @@ fn say_flights(flights: &[FlightReport], what: &str, error: bool) {
 #[cfg(feature = "diagnostics")]
 fn unfinished_flights() {
     let Some(flights) = line_snapshot(1) else {
-        tracing::warn!("unfinished: line of flights unavailable");
+        crate::stall::later(|| tracing::warn!("unfinished: line of flights unavailable"));
         return;
     };
     if flights.is_empty() {
-        tracing::warn!("unfinished: no flight in the line");
+        crate::stall::later(|| tracing::warn!("unfinished: no flight in the line"));
         return;
     }
-    say_flights(&flights, "unfinished", false);
+    crate::stall::later(move || say_flights(&flights, "unfinished", false));
 }
 
 /// Diagnostics: the rest of a wait for the card that already took long, in
@@ -21104,16 +21559,18 @@ fn wait_long(event: HANDLE, what: &str) {
     }
 }
 
-/// Waits for `event`, which the card sets at a fence value. With the
-/// debugging aids, a wait of more than 10 s is said (once per wait, and
-/// again when it ends): a title that stops making frames with no other
-/// line then shows whether the card is what it waits for (a shader that
-/// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
-fn wait_card(event: HANDLE, what: &'static str) {
+/// Waits for `event`, which the card sets at a fence value. One that takes
+/// long is said with where the queues stand ([`cardwait::wait`]). Without
+/// that watchdog (`LARP_CARD_WAIT=0`) and with the debugging aids, a wait
+/// of more than 10 s is said (once per wait, and again when it ends): a
+/// title that stops making frames with no other line then shows whether the
+/// card is what it waits for (a shader that does not end, a fence nothing
+/// signals) or not; a removed device found after that ends the run
+/// ([`wait_long`]).
+fn wait_card(event: HANDLE, awaited: cardwait::Awaited) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     if cardwait::mode() != cardwait::Mode::Off {
-        cardwait::wait(event, what, || {
+        cardwait::wait(event, awaited, &[], || {
             #[cfg(feature = "diagnostics")]
             unfinished_flights();
         });
@@ -21121,6 +21578,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(feature = "diagnostics")]
     {
+        let what = awaited.what;
         let started = std::time::Instant::now();
         // SAFETY: an event of ours.
         if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
@@ -21133,7 +21591,6 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
         // SAFETY: an event of ours.
         unsafe { WaitForSingleObject(event, INFINITE) };
     }
@@ -21995,12 +22452,22 @@ impl Meter {
                 );
                 if let Some(sample) = detail {
                     let [lock, setup, refresh, send, queue] = sample.phases;
+                    let [tiles, mips, textures, objects, pieces, buffers, copy_queue, card, close] = sample.send_parts;
                     tracing::warn!(
                         dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
                         submit_lock_ms = format_args!("{lock:.2}"),
                         prep_setup_ms = format_args!("{setup:.2}"),
                         prep_refresh_ms = format_args!("{refresh:.2}"),
                         prep_send_ms = format_args!("{send:.2}"),
+                        send_tiles_ms = format_args!("{tiles:.2}"),
+                        send_mips_ms = format_args!("{mips:.2}"),
+                        send_textures_ms = format_args!("{textures:.2}"),
+                        send_objects_ms = format_args!("{objects:.2}"),
+                        send_pieces_ms = format_args!("{pieces:.2}"),
+                        send_buffers_ms = format_args!("{buffers:.2}"),
+                        send_copy_queue_ms = format_args!("{copy_queue:.2}"),
+                        send_card_ms = format_args!("{card:.2}"),
+                        send_close_ms = format_args!("{close:.2}"),
                         async_submit_ms = format_args!("{queue:.2}"),
                         sync_submit_ms = format_args!("{:.2}", sample.synchronous_ms),
                         relay_wait_ms = format_args!("{:.2}", sample.relay_ms),
@@ -22390,7 +22857,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VODKA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = format!(" | Insane {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -22698,6 +23165,7 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             }
             crate::cardzones::layer_close(list);
+            crate::rrraw::present(&copy);
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -23328,9 +23796,8 @@ impl Host {
         // the first world frame in seven runs, and the memory line,
         // seconds later, was the first to show it. We reserve nothing
         // and make the swap chain once, at the start.)
-        static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
-        let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
+        let last = [0, 1, 2].map(|i| CARD_MEMORY[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
             tracing::debug!(
                 "card memory: the system changed its budget from {} MB to {} MB (frame {}); at the last look {} MB of \
@@ -23850,8 +24317,39 @@ impl Host {
 mod removal_tests {
     use super::*;
 
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    #[test]
+    fn device_removed_data_stays_off_when_the_player_says_so() {
+        for off in [None, Some(""), Some("0"), Some(" off "), Some("OFF")] {
+            assert_eq!(dred_mode_of(off), DredMode::Off, "{off:?}");
+        }
+        assert_eq!(dred_mode_of(Some("HW ")), DredMode::Hardware);
+        assert_eq!(dred_mode_of(Some("1")), DredMode::Full);
+    }
+
+    #[test]
+    fn stall_removal_names_the_stall_and_the_submissions() {
+        let text = stall_removal_text(20, 61700);
+        assert!(text.starts_with("host GPU device removed while no frame began for 20 s (frame 61700)"), "{text}");
+        assert!(text.contains("submissions started ") && text.contains(", finished "), "{text}");
+    }
+
+    #[test]
+    fn stall_removal_check_never_creates_the_host() {
+        // In a process of its own: other tests of this one may open the host.
+        const CHILD: &str = "LARP_TEST_STALL_REMOVAL_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            fail_if_removed_in_stall(20, 1);
+            assert!(!hardware_host_attempted(), "the stall watchdog created the host");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "host::removal_tests::stall_removal_check_never_creates_the_host"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
 
     #[test]
     fn successful_signal_never_queries_or_reports() {
@@ -23902,90 +24400,23 @@ mod removal_tests {
     }
 
     #[test]
-    fn launcher_removal_reason_follows_dred_and_notes_for_winner_and_loser() {
-        let gate = DredGate::new();
-        let report = |reason: &str, collect: fn() -> String| {
-            let failure = failure_details("signal failed".into(), Some(reason), &[]);
-            gate.report(DRED_WAIT, collect, |data| {
-                removal_text(failure.text, &data, "; list 0 notes unavailable", &failure.reason.unwrap())
-            })
-        };
-        let winner = report("Hung (0x887A0006)", || "; breadcrumbs".into());
-        assert_eq!(winner, "signal failed; breadcrumbs; list 0 notes unavailable; device removed: Hung (0x887A0006)");
-        let loser = report("Reset (0x887A0007)", || panic!("collected twice"));
-        assert_eq!(loser, "signal failed; another thread handled DRED; list 0 notes unavailable; device removed: Reset (0x887A0007)");
-    }
-
-    #[test]
-    fn dred_loser_waits_through_crash_log_write() {
-        let gate = DredGate::new();
-        let written = AtomicBool::new(false);
-        let (started, entering) = mpsc::sync_channel(0);
-        let (exit, exiting) = mpsc::channel();
-        std::thread::scope(|scope| {
-            gate.report(DRED_WAIT, || "; breadcrumbs".into(), |data| {
-                assert_eq!(data, "; breadcrumbs");
-                scope.spawn(|| {
-                    started.send(()).unwrap();
-                    gate.report(DRED_WAIT, || panic!("collected twice"), |note| {
-                        exit.send((written.load(Ordering::Relaxed), note)).unwrap();
-                    });
-                });
-                entering.recv().unwrap();
-                // The DRED walk is over, but the crash callback is still writing.
-                assert_eq!(exiting.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout));
-                written.store(true, Ordering::Relaxed);
-            });
-            let (logged, note) = exiting.recv_timeout(DRED_WAIT).unwrap();
-            assert!(logged);
-            assert!(note.contains("another thread"));
-        });
-    }
-
-    #[test]
-    fn dred_loser_can_exit_while_the_driver_is_stalled() {
-        let gate = DredGate::new();
-        let (exit, exiting) = mpsc::channel();
-        std::thread::scope(|scope| {
-            gate.report(DRED_WAIT, || {
-                scope.spawn(|| {
-                    let timeout = Duration::from_millis(50);
-                    let start = Instant::now();
-                    gate.report(timeout, || panic!("collected twice"), |note| {
-                        assert!(start.elapsed() >= timeout);
-                        exit.send(note).unwrap();
-                    });
-                });
-                // Model a driver call waiting for a lock held by the loser.
-                assert!(exiting.recv_timeout(Duration::from_secs(2)).unwrap().contains("timed out"));
-                "; breadcrumbs".into()
-            }, |_| {});
-        });
-    }
-
-    #[test]
-    fn dred_recursive_report_never_waits_on_itself() {
-        let gate = DredGate::new();
-        gate.report(DRED_WAIT, || {
-            let start = Instant::now();
-            let note = gate.report(DRED_WAIT, || panic!("collected twice"), |note| note);
-            assert!(note.contains("this thread"));
-            assert!(start.elapsed() < DRED_WAIT);
-            "; breadcrumbs".into()
-        }, |_| {});
-    }
-
-    #[test]
-    fn dred_unwind_releases_other_reporters() {
-        let gate = DredGate::new();
-        let result = std::panic::catch_unwind(|| {
-            gate.report(DRED_WAIT, String::new, |_| panic!("crash logger failed"));
-        });
-        assert!(result.is_err());
-        std::thread::scope(|scope| {
-            let note = scope.spawn(|| gate.report(Duration::ZERO, || panic!("collected twice"), |note| note));
-            assert!(note.join().unwrap().contains("another thread"));
-        });
+    fn the_removal_reason_ends_the_report_however_long_the_rest_is() {
+        let report = |data: &str| removal_text("signal failed".into(), data, "; list 0 notes unavailable", "Hung (0x887A0006)");
+        assert_eq!(
+            report("; breadcrumbs"),
+            ("signal failed; breadcrumbs; list 0 notes unavailable; device removed: Hung (0x887A0006)".into(), false)
+        );
+        // Cut between characters, below what the launcher reads of a line.
+        let (text, cut) = report(&format!("; stopped{}", "\u{e9}".repeat(20_000)));
+        assert!(cut && text.len() < 14 << 10);
+        assert!(text.starts_with("signal failed; stopped"));
+        assert!(text.ends_with(" (cut, whole in the log); device removed: Hung (0x887A0006)"));
+        // The log has all of it, in lines short enough.
+        let whole = format!("a{}", "\u{e9}".repeat(10));
+        let parts: Vec<&str> = pieces(&whole, 8).collect();
+        assert!(parts.iter().all(|p| !p.is_empty() && p.len() <= 8), "{parts:?}");
+        assert_eq!(parts.concat(), whole);
+        assert_eq!(pieces("", 8).count(), 0);
     }
 
     #[test]
@@ -24002,9 +24433,9 @@ mod removal_tests {
             panic!("poison local notes");
         });
         assert!(tail_notes(&notes).is_none());
-        let pipelines = Mutex::new(Vec::<std::sync::Arc<str>>::new());
-        let _busy = pipelines.lock().unwrap();
-        assert_eq!(describe_pipelines(try_snapshot(&pipelines, Clone::clone).as_deref()), "unavailable");
+        let record = Recording::new(true);
+        let _busy = record.session();
+        assert_eq!(describe_pipelines(record.try_pipelines().as_ref()), "unavailable");
         let busy_line = LINE.lock().unwrap();
         assert!(line_snapshot(3).is_none());
         drop(busy_line);
@@ -24124,11 +24555,15 @@ unsafe fn append_breadcrumbs(
             "; {list} stopped at command {done} of {} ({})", p.BreadcrumbCount, op_text(history[done as usize])
         ));
         let run = index.map(|i| runs[i]);
+        // Without markers (`LARP_D3D12_DRED=hw`) the list's pipelines are all
+        // that names a program.
+        if (done == 0 || !history.contains(&D3D12_AUTO_BREADCRUMB_OP_SETMARKER))
+            && let Some(r) = run
+        {
+            let pipelines = describe_pipelines(r.record.try_pipelines().as_ref());
+            stopped.push_str(&format!(", its pipelines {pipelines}"));
+        }
         if done == 0 {
-            if let Some(r) = run {
-                let pipelines = describe_pipelines(r.record.try_pipelines().as_deref());
-                stopped.push_str(&format!(", its pipelines {pipelines}"));
-            }
             continue;
         }
         // The k-th marker command is the k-th note.
@@ -24149,11 +24584,12 @@ unsafe fn append_breadcrumbs(
     if progress.is_empty() {
         text.push_str("; DRED returned no command lists. The failing operation is unknown.");
     } else {
-        text.push_str(&format!("; breadcrumbs (commands done/recorded): {}", progress.join(", ")));
+        // Where the card stood comes before the long list of what it did.
+        text.push_str(&stopped);
         if !unfinished {
             text.push_str("; every reported command list had finished. The failing operation is unknown.");
         }
-        text.push_str(&stopped);
+        text.push_str(&format!("; breadcrumbs (commands done/recorded): {}", progress.join(", ")));
     }
 }
 
@@ -25070,7 +25506,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("VODKA"),
+            w!("Insane"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -25641,14 +26077,17 @@ mod target_views_and_card_before_tests {
 
     #[test]
     fn standalone_card_checks_reuse_lists_of_the_submitting_queue_type() {
-        use super::{CardChecks, Host};
+        use super::{CardChecks, Host, new_tail_list_if_needed};
         use crate::queues::{COMPUTE, GRAPHICS};
+        use std::time::{Duration, Instant};
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows::core::Interface;
 
         let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
         let compute = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-        // SAFETY: local WARP objects only. No list is ever submitted to a queue.
+        // SAFETY: local WARP objects. Each pair stays alive until its queue
+        // signals completion, before it can return to the pool.
         unsafe {
             let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
                 eprintln!("no WARP adapter: skipped");
@@ -25668,16 +26107,30 @@ mod target_views_and_card_before_tests {
             assert_eq!(pair.1.GetType(), compute);
             let compute_list = pair.1.clone();
             pool.push(pair);
-            for (queue, compute_type, expected) in [
-                (GRAPHICS, compute, &graphics_list),
-                (COMPUTE, direct, &graphics_list),
-                (COMPUTE, compute, &compute_list),
+            for (queue, compute_type, queue_type, expected) in [
+                (GRAPHICS, compute, direct, &graphics_list),
+                (COMPUTE, direct, direct, &graphics_list),
+                (COMPUTE, compute, compute, &compute_list),
             ] {
-                let pair = pool.take(&device, queue, compute_type);
+                let pair = new_tail_list_if_needed(false, || pool.take(&device, queue, compute_type)).unwrap();
                 assert_eq!(&pair.1, expected);
+                let submit: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: queue_type, ..Default::default() })
+                    .unwrap();
+                assert_eq!(pair.1.GetType(), submit.GetDesc().Type);
                 pair.0.Reset().unwrap();
                 pair.1.Reset(&pair.0, None).unwrap();
                 pair.1.Close().unwrap();
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                submit.ExecuteCommandLists(&[Some(pair.1.cast().unwrap())]);
+                submit.Signal(&fence, 1).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while fence.GetCompletedValue() == 0 {
+                    assert!(Instant::now() < deadline, "standalone list timed out on {queue_type:?}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                device.GetDeviceRemovedReason().unwrap();
+                assert_eq!(fence.GetCompletedValue(), 1);
                 pool.push(pair);
             }
         }
@@ -26677,6 +27130,8 @@ mod fed_prelude_tests {
                 .args(["--exact", "host::fed_prelude_tests::warp_fed_prelude", "--nocapture"])
                 .env(CHILD, "1")
                 .env("LARP_ASYNC_COMPUTE", "1")
+                .env_remove("LARP_SNAPSHOT_SCATTER")
+                .env_remove("LARP_SNAPSHOT_WIPE")
                 .env_remove("LARP_ONE_QUEUE")
                 .status()
                 .unwrap();
@@ -26696,14 +27151,27 @@ mod fed_prelude_tests {
         check_epochs(host, &shadow);
         check_barrier_scaling(host, &shadow);
         check_queue_order(host, &shadow);
-        check_replay(host, &shadow, false);
-        check_replay(host, &shadow, true);
+        // Offset in the source, bytes read there and bytes in the slot. The
+        // odd bytes keep the first two off the dispatch.
+        let copied = vec![(3, 13, 256), (65, 17, 256)];
+        let mut wiped = copied.clone();
+        wiped.extend((0..SNAPSHOT_WIPE_LEAST as u64).map(|i| (97 + i, 9, 256)));
+        // A slot of more than one round of the shader's threads, a full one
+        // and one of zeros only.
+        let mut dispatched = vec![(20, 12, 256), (68, 300, 512), (4, 256, 256), (0, 0, 256)];
+        dispatched.extend((0..fedscatter::LEAST as u64).map(|i| (96 + 4 * i, 8, 256)));
+        for (slots, dispatch) in [(copied, false), (wiped, false), (dispatched, true)] {
+            for compute in [false, true] {
+                check_replay(host, &shadow, compute, &slots, dispatch);
+            }
+        }
 
         // Last because this installs the process-wide fed heap.
         let list = host.new_list().unwrap();
         crate::draw::check_fed_cbv_scaling(&list);
         assert_barrier_scaling(&list);
         list.close();
+        eprintln!("fed prelude test: ran on WARP");
     }
 
     fn check_lifetime(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {
@@ -26758,6 +27226,59 @@ mod fed_prelude_tests {
         assert!(list.take_fed_snapshots(&mut noted).is_none() && noted.snapshots.is_empty());
         list.close();
         list.release();
+    }
+
+    #[test]
+    fn a_wipe_covers_each_slabs_new_slots_and_no_older_ones() {
+        let slot = |slab_idx, dst_offset, copy_len, pad_len| FedSnapshot {
+            src_offset: 0, slab_idx, dst_offset, src_idx: 0, copy_len, pad_len,
+        };
+        // Slots before 512 of the first slab belong to an earlier batch.
+        let copies = [slot(0, 512, 13, 243), slot(0, 768, 256, 0), slot(1, 0, 0, 512), slot(1, 512, 300, 212)];
+        assert_eq!(snapshot_spans(&copies).as_slice(), [(0, 512, 1024), (1, 0, 1024)]);
+        assert!(snapshot_spans(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_wipe_goes_ahead_of_every_payload_and_leaves_the_same_bytes() {
+        let slot = |slab_idx, dst_offset, copy_len, pad_len| FedSnapshot {
+            src_offset: 0, slab_idx, dst_offset, src_idx: 0, copy_len, pad_len,
+        };
+        // Over 64 KiB of the first slab, then on into the next one.
+        let copies = [
+            slot(0, 512, 13, 243), slot(0, 768, 300, 0x1_0000 - 300), slot(0, 0x1_0300, 256, 0),
+            slot(1, 0, 0, 512), slot(1, 512, 300, 212),
+        ];
+        assert!(!wipes(&copies[..4]));
+        assert!(wipes(&copies));
+        // What a slab holds: never written (1), zero or payload (2).
+        let run = |wipe| {
+            let mut slabs = [vec![1u8; 0x2_0000], vec![1u8; 0x2_0000]];
+            let (mut zeros, mut ordered, mut payloads) = (0, Vec::new(), 0);
+            capture_steps(&copies, wipe, |step| match step {
+                SnapshotStep::Zero { slab, at, len } => {
+                    assert!(ordered.is_empty() && (1..=ZEROS_COPY_LEN).contains(&len));
+                    zeros += 1;
+                    slabs[slab as usize][at as usize..(at + len) as usize].fill(0);
+                }
+                SnapshotStep::Order(spans) => {
+                    assert_eq!(payloads, 0);
+                    ordered.extend(spans.iter().map(|s| s.0));
+                }
+                SnapshotStep::Payload(copy) => {
+                    payloads += 1;
+                    slabs[copy.slab_idx as usize][copy.dst_offset as usize..][..copy.copy_len as usize].fill(2);
+                }
+            });
+            (slabs, zeros, ordered, payloads)
+        };
+        let (wiped, zeros, ordered, payloads) = run(true);
+        // Two chunks of the first slab, one of the second, both ordered.
+        assert_eq!((zeros, ordered.as_slice(), payloads), (3, &[0, 1][..], 4));
+        let (padded, zeros, ordered, payloads) = run(false);
+        assert_eq!((zeros, ordered.len(), payloads), (4, 0, 4));
+        assert!(wiped == padded);
+        assert!(wiped[0][..512].iter().all(|&b| b == 1), "an older batch's slots");
     }
 
     fn check_epochs(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {
@@ -26845,33 +27366,47 @@ mod fed_prelude_tests {
         }
     }
 
-    fn check_replay(host: &Host, shadow: &Arc<crate::shadow::Shadow>, compute: bool) {
-        let (upload, data) = host.upload_buffer(Pool::Bind, 512).unwrap();
-        let readback = host.read_back_buffer(Pool::Diagnostics, 512).unwrap();
+    /// The slots hold the bytes the source had at the list's first run and
+    /// zeros behind them, on a run after the source changed too, and nothing
+    /// past the slots is written.
+    fn check_replay(
+        host: &Host, shadow: &Arc<crate::shadow::Shadow>, compute: bool, slots: &[(u64, u64, u64)], dispatch: bool,
+    ) {
+        const BYTES: usize = 4096;
+        let (upload, data) = host.upload_buffer(Pool::Bind, BYTES as u64).unwrap();
+        let readback = host.read_back_buffer(Pool::Diagnostics, BYTES as u64).unwrap();
         let list = host.new_list_for(compute).unwrap();
-        list.prelude_card_snapshot(shadow, 0x10003, 13, 256).unwrap();
-        list.prelude_card_snapshot(shadow, 0x10041, 17, 256).unwrap();
+        // Never zero, so a byte the capture left alone shows.
+        let payload = std::array::from_fn::<_, BYTES, _>(|i| (i % 251 + 1) as u8);
+        let mut expected = Vec::new();
+        for &(from, len, need) in slots {
+            list.prelude_card_snapshot(shadow, 0x10000 + from, len, need).unwrap();
+            expected.extend_from_slice(&payload[from as usize..(from + len) as usize]);
+            expected.resize(expected.len() + (need - len) as usize, 0);
+        }
+        assert!(expected.len() < BYTES);
+        expected.extend_from_slice(&payload[expected.len()..]);
         let slab = list.record.session().prelude_constants(|c| c.slabs[0].0.clone());
-        // SAFETY: all buffers are at least 512 bytes, held across each
-        // synchronous execute. Map only after the readback copy completes.
+        // SAFETY: the source has 512 bytes and the other buffers at least
+        // BYTES, held across each synchronous execute. Map only after the
+        // readback copy completes.
         unsafe {
             list.note_gpu_work();
             crate::barriers::sync_on(&list.list7);
-            list.list.CopyBufferRegion(&readback, 0, &slab, 0, 512);
+            list.list.CopyBufferRegion(&readback, 0, &slab, 0, BYTES as u64);
             list.close();
-            let payload = std::array::from_fn::<_, 512, _>(|i| (i % 251 + 1) as u8);
             for again in [false, true] {
                 let prep = host.new_list().unwrap();
                 prep.note_gpu_work();
                 if again {
-                    std::ptr::write_bytes(data, 0xdd, 512);
+                    std::ptr::write_bytes(data, 0xdd, BYTES);
                 } else {
-                    std::ptr::copy_nonoverlapping(payload.as_ptr(), data, 512);
-                    // Poison every padding byte before the first capture.
-                    prep.list.CopyBufferRegion(&slab, 0, &upload, 0, 512);
+                    std::ptr::copy_nonoverlapping(payload.as_ptr(), data, BYTES);
+                    // Poison the slab before the first capture.
+                    prep.list.CopyBufferRegion(&slab, 0, &upload, 0, BYTES as u64);
                 }
                 // Poison the readback too, so skipping the replay cannot pass.
-                prep.list.CopyBufferRegion(&readback, 0, &upload, 0, 512);
+                prep.list.CopyBufferRegion(&readback, 0, &upload, 0, BYTES as u64);
                 prep.list.CopyBufferRegion(&shadow.buffer, 0, &upload, 0, 512);
                 prep.close();
                 host.execute(&[&prep]);
@@ -26883,13 +27418,13 @@ mod fed_prelude_tests {
                     host.execute(&[&list]);
                 }
                 host.device.GetDeviceRemovedReason().unwrap();
+                // Only the dispatch's table takes scratch memory here.
+                assert_eq!(list.scratch_kept() != 0, dispatch);
                 let mut mapped = std::ptr::null_mut();
                 readback.Map(0, None, Some(&mut mapped)).unwrap();
-                let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), 512);
-                assert_eq!(&bytes[..13], &payload[3..16]);
-                assert!(bytes[13..256].iter().all(|&v| v == 0));
-                assert_eq!(&bytes[256..273], &payload[65..82]);
-                assert!(bytes[273..].iter().all(|&v| v == 0));
+                let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), BYTES);
+                let wrong = bytes.iter().zip(&expected).position(|(a, b)| a != b);
+                assert_eq!(wrong, None, "compute {compute}, dispatch {dispatch}, again {again}");
                 readback.Unmap(0, None);
                 assert!(list.record.session().prelude_constants(|c| c.pending.copies.is_empty() && c.slabs.len() == 1));
             }

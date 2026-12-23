@@ -59,7 +59,7 @@ const virtualKeys: Record<string, number> = {
   MOUSE1: 1, MOUSE2: 2, MOUSE3: 4, MOUSE4: 5, MOUSE5: 6, BACKSPACE: 8, TAB: 9, ENTER: 13,
   WHEELUP: 14, WHEELDOWN: 15, // Synthetic keys in gameinput/mnk.rs.
   SHIFT: 16, CTRL: 17, ALT: 18, CAPSLOCK: 20, ESC: 27, SPACE: 32, PAGEUP: 33, PAGEDOWN: 34,
-  END: 35, HOME: 36, LEFT: 37, UP: 38, RIGHT: 39, DOWN: 40, INSERT: 45, DELETE: 46,
+  PAUSE: 19, SCROLLLOCK: 145, PRINTSCREEN: 44, END: 35, HOME: 36, LEFT: 37, UP: 38, RIGHT: 39, DOWN: 40, INSERT: 45, DELETE: 46,
   LSHIFT: 160, RSHIFT: 161, LCTRL: 162, RCTRL: 163, LALT: 164, RALT: 165,
 }
 
@@ -69,6 +69,15 @@ export function bindingKeyId(token: string): number | string {
   if (/^NUM\d$/.test(key)) return 96 + Number(key.slice(3))
   if (key.length === 1) return key.charCodeAt(0)
   return /^0X[0-9A-F]{1,2}$/.test(key) ? Number(key) : virtualKeys[key] ?? key
+}
+
+export function shortcutConflict(values: Record<string, string>, token: string, except?: string): boolean {
+  const key = bindingKeyId(token)
+  if (key === 'OFF') return false
+  // The overlay takes F7 before first person, even in older profiles. Keep it reserved for actions.
+  if (key === 0x76 && (except === 'panel_key' || except === 'first_person_key')) return false
+  return Object.entries({ menu_key: 'f10', panel_key: 'f9', first_person_key: 'f7' })
+    .some(([id, fallback]) => id !== except && key === bindingKeyId(values[id] || fallback))
 }
 
 // Only conflict checks expand a generic modifier into both sides.

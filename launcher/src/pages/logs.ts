@@ -3,7 +3,7 @@ import { backendText } from '../backend-text'
 import { defaultUpscalerMode, icons, launchFields } from '../controls'
 import { flashCopied, setNotice } from '../feedback'
 import { t } from '../i18n'
-import { el, isBulkSetupFix, settingValue, tx } from '../render'
+import { el, isBulkSetupFix, larpRootDir, settingValue, shaderFolderIssue, tx } from '../render'
 import { state, type NoticeAction } from '../state'
 import { type ProcessStatus } from '../types'
 import { esc, renderChoices, renderSwitch } from '../ui'
@@ -49,6 +49,21 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
     return {
       text: raw,
       actions: total === 0 ? [{ label: 'Choose Folder', action: 'notice-pick-game', primary: true }, logs] : [logs],
+    }
+  }
+  if (raw.startsWith('Incompatible lighting-tile shaders: ')) {
+    const custom = state.config.paths.shaderReplace
+    const root = larpRootDir()
+    // On Linux an environment variable can select another folder.
+    const issue = shaderFolderIssue()
+    const folder = custom || (root && !state.config.linux && root + (root.includes('\\') ? '\\' : '/') + 'shader-replace')
+    return {
+      text: backendText(raw) + (folder ? ' ' + t('Shader folder in use: {0}', folder) : issue ? ' ' + backendText(issue.detail) : ''),
+      actions: issue?.fix
+        ? [{ label: 'Use bundled shaders', action: 'setup-shader-folder', primary: true }, logs]
+        : custom
+          ? [{ label: 'Open System', action: 'notice-open-setup', primary: true }, logs]
+          : [{ ...logs, primary: true }],
     }
   }
   // Refine the backend's diagnosis, never a code embedded in a panic or quoted game output.

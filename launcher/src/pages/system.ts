@@ -417,6 +417,15 @@ async function applySetupFix(id: string): Promise<boolean> {
         clearTrimUndo()
       }
       state.setupResults[id] = t('Recommended settings applied.')
+    } else if (id === 'shader-folder') {
+      // Only the setting changes. The old folder may be a mod someone still wants.
+      delete state.setupResults[id]
+      await invoke<void>('check_bundled_shaders', { larpExe: state.config.paths.larpExe })
+      if (!await views.changePath('shaderReplace', '')) {
+        state.setupResults[id] = t('The shader folder setting was not changed. {0}', state.notice?.text ?? '')
+        return false
+      }
+      state.setupResults[id] = t('Insane now uses its bundled shaders. The old folder was kept.')
     } else if (id === 'gpu') {
       await invoke<void>('open_link', { name: 'larpcity-releases' })
     } else if (id === 'driver') {
@@ -640,12 +649,14 @@ async function runSetupAction(name: string, triggerBtn?: HTMLButtonElement): Pro
       if (id === 'pagefile' || id === 'dxr') await reviewSetupChange(id, name === 'setup-restore')
       break
     }
+    case 'setup-shader-folder':
     case 'setup-fix': {
-      const id = triggerBtn?.dataset.fix ?? ''
+      // Notices offer the shader folder fix without a row of their own.
+      const id = name === 'setup-shader-folder' ? 'shader-folder' : triggerBtn?.dataset.fix ?? ''
       if (id) {
         const ok = await applySetupFix(id)
         await refreshPcChecks()
-        if (state.setupResults[id] && (!ok || state.setupChecks.some(c => c.id === id && c.status === 'ok'))) {
+        if (state.setupResults[id] && (!ok || id === 'shader-folder' || state.setupChecks.some(c => c.id === id && c.status === 'ok'))) {
           setNotice(state.setupResults[id], !ok)
         }
       }

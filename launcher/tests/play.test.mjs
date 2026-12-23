@@ -11,7 +11,7 @@ const names = ['gameFileWarning', 'runtimeInstallStatus', 'runtimePercent', 'sel
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
-  'playHeading', 'statusText', 'activityText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
+  'playHeading', 'statusText', 'activityText', 'updateTopbarLiveChip', 'updateGpuProfileButton', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
   'requestPlayAfterFocus', 'renderFactsBarInner']
 const variables = ['TITLE_CASE', 'activeInputs', 'preparedProfiles', 'preparedInputs', 'launchAfter', 'focusAfterStart']
 const parts = statements.filter(node =>
@@ -283,16 +283,16 @@ test('inline install targets only the active provider, including Auto and a cust
     assert.equal(s.runtimeNote('dlss').includes('DLSS INT8'), expected.includes('dlss-int8'))
     s.packages[0].status = 'Missing'
     assert.deepEqual([...s.dlssFgStackState().missingIds], ['streamline', ...expected])
-    // RTX 20/30 load their hook for a live switch in F10, so it still needs its packages.
-    const older = ['turing', 'ampere'].includes(arch)
+    // Only the INT8 proxy needs these packages with frame generation off or FSR active.
+    const standby = ['turing', 'ampere'].includes(arch) && mode !== 'off'
     for (const values of [{ frame_generator: 'fsr' }, { frame_generator: 'dlss', frame_generation: 'off' }]) {
       Object.assign(s.values, values)
-      assert.deepEqual([...s.dlssFgStackState().missingIds], older ? ['streamline', ...expected] : [], arch)
-      assert.equal(s.runtimeNote('dlss').includes('data-action="install-dlss-fg"'), older, arch)
+      assert.deepEqual([...s.dlssFgStackState().missingIds], standby ? ['streamline', ...expected] : [], arch)
+      assert.equal(s.runtimeNote('dlss').includes('data-action="install-dlss-fg"'), standby, arch)
     }
     // openNR keeps the unlocker out. INT8 stays.
     s.values.neural_rendering = 'on'
-    assert.deepEqual([...s.dlssFgStackState().missingIds], older && mode !== 'off' ? ['streamline', ...expected] : [], arch)
+    assert.deepEqual([...s.dlssFgStackState().missingIds], standby ? ['streamline', ...expected] : [], arch)
     s.values.neural_rendering = 'off'
     Object.assign(s.values, { frame_generator: 'xess', frame_generation: multiplier })
     assert.deepEqual([...s.dlssFgStackState().missingIds], [], arch)

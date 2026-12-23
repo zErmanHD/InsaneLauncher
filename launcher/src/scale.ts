@@ -13,11 +13,16 @@ const UI_SCALE_CHOICES: [string, string][] = [
   ['1.5', '150%'],
 ]
 
-let appliedZoom = 0
+let zoomRequest = 0
+let dispatchedRequest = 0
+let targetZoom = 0
+let nativeRequest = 0
+let nativeZoom = 1
+let unsavedUiScale: string | undefined
 
 function readUiScale(): string {
   try {
-    const value = localStorage.getItem(UI_SCALE_KEY)
+    const value = unsavedUiScale ?? localStorage.getItem(UI_SCALE_KEY)
     return value && UI_SCALE_CHOICES.some(([v]) => v === value) ? value : 'auto'
   } catch {
     return 'auto'
@@ -27,8 +32,10 @@ function readUiScale(): string {
 function writeUiScale(value: string): void {
   try {
     localStorage.setItem(UI_SCALE_KEY, value)
+    unsavedUiScale = undefined
   } catch {
-    // storage unavailable: the choice lasts for this session only
+    // A failed write can leave an older preference readable.
+    unsavedUiScale = value
   }
 }
 
@@ -60,16 +67,25 @@ async function autoUiZoom(): Promise<number> {
 }
 
 async function applyUiScale(): Promise<void> {
+  const request = ++zoomRequest
   const pref = readUiScale()
   const zoom = pref === 'auto' ? await autoUiZoom() : Number(pref)
-  if (!Number.isFinite(zoom) || Math.abs(zoom - appliedZoom) < 0.001) return
-  appliedZoom = zoom
+  // A resize can still be measuring Auto when the user picks a size.
+  if (request !== zoomRequest) return
+  if (!Number.isFinite(zoom) || Math.abs(zoom - targetZoom) < 0.001) return
+  dispatchedRequest = request
+  targetZoom = zoom
   try {
     await getCurrentWebview().setZoom(zoom)
+    if (request < nativeRequest) return
+    nativeRequest = request
+    nativeZoom = zoom
   } catch {
-    // outside Tauri (vite dev in a browser): CSS zoom is close enough
-    document.documentElement.style.zoom = String(zoom)
+    // A redraw at the same size can skip dispatch while this call is pending.
+    if (request !== dispatchedRequest) return
   }
+  // CSS multiplies the webview zoom. Remove it once native zoom catches up.
+  document.documentElement.style.zoom = targetZoom === nativeZoom ? '' : String(targetZoom / nativeZoom)
 }
 
 function renderUiScaleControl(): string {

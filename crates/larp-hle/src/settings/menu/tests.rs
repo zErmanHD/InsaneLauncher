@@ -39,7 +39,7 @@ fn open_menu() -> State {
         menu: Menu { open: true, ..Menu::default() },
         manager: None,
         live: false,
-        applied: false,
+        applied: None,
     }
 }
 
@@ -225,8 +225,7 @@ fn escape_beats_a_fresh_key_and_click_on_release_or_during_rebind() {
         std::fs::create_dir(&root).unwrap();
         let path = root.join("bindings.ini");
         std::fs::File::create_new(&path).unwrap();
-        let blocker = path.with_extension("ini.new");
-        std::fs::create_dir(&blocker).unwrap();
+        let blocker = mnk::block_binding_save(&path);
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
             .env(CHILD, &root)
@@ -234,7 +233,7 @@ fn escape_beats_a_fresh_key_and_click_on_release_or_during_rebind() {
             .env("LARP_MNK_BINDINGS", &path)
             .env("LARP_DATA_DIR", &path)
             .output();
-        std::fs::remove_dir(blocker).unwrap();
+        drop(blocker);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
         let output = output.unwrap();
@@ -250,7 +249,7 @@ fn escape_beats_a_fresh_key_and_click_on_release_or_during_rebind() {
     let path = root.join("bindings.ini");
     assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
     assert_eq!(std::env::var_os("LARP_MNK_BINDINGS").as_deref(), Some(path.as_os_str()));
-    assert!(path.is_file() && path.with_extension("ini.new").is_dir());
+    assert!(path.is_file());
     assert_eq!(mnk::bindings_path(), Some(path));
 
     for (capturing, click) in [(false, false), (true, false), (true, true)] {
@@ -1006,6 +1005,66 @@ fn choosing_xess_frame_generation_waits_for_the_next_start() {
 }
 
 #[test]
+fn overlay_key_persists_the_same_mode_as_the_menu() {
+    if !isolated(&[("LARP_PERF_OVERLAY", "")]) { return }
+    use larp_gpu::overlay::perf::{self, Size};
+    let path = std::env::temp_dir().join(format!("larp-overlay-{}.ini", std::process::id()));
+    let text = "[picture]\r\nperf_overlay = simple ; keep\r\n";
+    std::fs::write(&path, text).unwrap();
+    crate::settings::load(path.clone());
+    for (mode, name) in [(Size::Full, "full"), (Size::Off, "default"), (Size::Simple, "simple")] {
+        cycle_overlay();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace("simple", name));
+        crate::settings::load(path.clone());
+        assert_eq!(perf::size(), mode);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn overlay_environment_does_not_replace_the_saved_mode() {
+    if !isolated(&[("LARP_PERF_OVERLAY", "1")]) { return }
+    use larp_gpu::overlay::perf::{self, Size};
+    let path = std::env::temp_dir().join(format!("larp-overlay-env-{}.ini", std::process::id()));
+    let text = "perf_overlay = simple\n";
+    std::fs::write(&path, text).unwrap();
+    crate::settings::load(path.clone());
+    assert_eq!(perf::size(), Size::Full);
+    for mode in [Size::Off, Size::Simple, Size::Full] {
+        cycle_overlay();
+        assert_eq!(perf::size(), mode);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn overlay_cycles_through_failed_saves_and_recovers() {
+    if !isolated(&[("LARP_PERF_OVERLAY", "")]) { return }
+    use larp_gpu::overlay::perf::{self, Size};
+    let path = std::env::temp_dir().join(format!("larp-overlay-locked-{}.ini", std::process::id()));
+    let text = "perf_overlay = simple\n";
+    std::fs::write(&path, text).unwrap();
+    crate::settings::load(path.clone());
+    // Refuse writes deterministically, including when running with elevated permissions.
+    std::fs::write(&path, b"\0").unwrap();
+    for mode in [Size::Full, Size::Off, Size::Simple] {
+        cycle_overlay();
+        assert_eq!(perf::size(), mode);
+        let guard = state();
+        let s = guard.as_ref().unwrap();
+        let opt = option(s, "perf_overlay").unwrap();
+        assert_eq!(change::effective(s, opt), Some(mode as u32 as f64));
+        assert_eq!(opt.wanted, Some(Size::Simple as usize));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "\0");
+    }
+    std::fs::write(&path, text).unwrap();
+    cycle_overlay();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "perf_overlay = full\n");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn panel_key_previews_saves_and_resets_without_a_frame_reset() {
     if !isolated(&[]) { return }
     use crate::modules::gameinput::is_perf_key;
@@ -1033,6 +1092,25 @@ fn panel_key_previews_saves_and_resets_without_a_frame_reset() {
         assert!(!QUEUED.load(std::sync::atomic::Ordering::Acquire));
     }
     std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
+fn resetting_the_overlay_key_can_reclaim_f9_from_an_action() {
+    mnk::tests::with_hotkey_bindings(|ini| {
+        let mut s = menu_with_options();
+        s.path = ini.with_file_name("settings.ini");
+        let index = s.opts.iter().position(|o| o.def.key == "panel_key").unwrap();
+        let def = s.opts[index].def;
+        change(&mut s, index, def.choice_index("f12"));
+        mnk::set_binding("MoveUp", Some(0x78)).unwrap();
+        assert!(mnk::uses_key(0x78));
+        change(&mut s, index, def.choice_index("f9"));
+        assert!(s.menu.status.as_ref().unwrap().problem);
+        change(&mut s, index, None);
+        assert!(crate::modules::gameinput::is_perf_key(0x78));
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("panel_key = default"));
+        std::fs::remove_file(s.path).unwrap();
+    });
 }
 
 #[test]
@@ -1116,6 +1194,82 @@ fn overlay_environment_overrides_are_fixed_and_leave_the_file_alone() {
 }
 
 #[test]
+fn raw_reflections_lock_dlss_and_ray_reconstruction_and_nothing_else_turns_them_off() {
+    if !isolated(&[]) { return }
+    use larp_gpu::rrraw::{ArmReport, TitleMode, arm, running};
+    let mut s = menu_with_options();
+    s.path = std::env::temp_dir().join(format!("larp-raw-held-{}.ini", std::process::id()));
+    let text = "[picture]\nupscaler = dlss\nray_reconstruction = on\nraw_reflections = on\n";
+    std::fs::write(&s.path, text).unwrap();
+    s.file = file::File::parse(text);
+    s.opts = crate::settings::options(&s.path, &s.file);
+    for opt in &mut s.opts {
+        opt.env = None;
+        if matches!(opt.def.key, "upscaler" | "ray_reconstruction" | "raw_reflections") {
+            crate::settings::ours(opt.def, opt.written());
+        }
+    }
+    let shown = |s: &State| {
+        let v = s.menu.shown.as_ref().unwrap();
+        let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
+        (row.control.clone(), v.info.notice.clone())
+    };
+    let held = ["upscaler", "ray_reconstruction"];
+    for key in held {
+        select(&mut s, Tab::Graphics, Item::Option(key));
+        assert!(!matches!(shown(&s).0, Control::Fixed(_)), "{key} is free before the start");
+    }
+    assert!(arm(ArmReport { sites: ArmReport::ALL_SITES, hooks: 0, title: TitleMode::Beer, reason: "ok" }) && running());
+    for (key, value) in held.into_iter().zip(["DLSS", "On"]) {
+        select(&mut s, Tab::Graphics, Item::Option(key));
+        let (control, notice) = shown(&s);
+        assert_eq!(control, Control::Fixed(value.into()));
+        assert!(notice.unwrap().contains("turn off Raw reflections and restart"));
+        for action in [Action::Press, Action::Reset, Action::Step(1), Action::Step(-1), Action::Fraction(0.0)] {
+            assert!(!act(&mut s, action, Instant::now()), "{key} {action:?}");
+        }
+        let at = s.opts.iter().position(|o| o.def.key == key).unwrap();
+        change(&mut s, at, Some(0));
+        assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text);
+    }
+    // The way out stays open, for the next start.
+    select(&mut s, Tab::Graphics, Item::Option("raw_reflections"));
+    assert!(matches!(shown(&s).0, Control::Switch(true)));
+    let raw = s.opts.iter().position(|o| o.def.key == "raw_reflections").unwrap();
+    change(&mut s, raw, Some(0));
+    assert!(std::fs::read_to_string(&s.path).unwrap().contains("raw_reflections = off"));
+    for key in held {
+        select(&mut s, Tab::Graphics, Item::Option(key));
+        let notice = shown(&s).1.unwrap();
+        assert!(notice.contains("until you restart") && notice.contains("off from the next start"), "{notice}");
+    }
+    let status = |s: &State| view::status(s, Item::Option("raw_reflections")).unwrap();
+    assert!(!status(&s).problem && status(&s).text.starts_with("This run: On"));
+    // Every value of the picture's own settings, frame generation and quality among them.
+    for def in larp_game::settings::SETTINGS.iter().filter(|def| matches!(
+        def.target,
+        OptionTarget::Upscaler | OptionTarget::UpscalerScale | OptionTarget::RayReconstruction | OptionTarget::RawReflections
+            | OptionTarget::FrameGeneration | OptionTarget::FrameGenerator | OptionTarget::Sharpening | OptionTarget::Sharpener
+            | OptionTarget::FullReflections | OptionTarget::TextureSharpness
+    )) {
+        for value in def.choices.iter().map(|c| Some(c.value)).chain([None]) {
+            crate::settings::ours(def, value);
+            assert!(running() && larp_gpu::rr::asked(), "{} = {value:?}", def.key);
+        }
+    }
+    // They failed and could not be ended: that comes first, though they are already off in the file.
+    larp_gpu::rrraw::overdue_from_now("a test");
+    assert!(status(&s).problem && status(&s).text.contains("Restart the game"));
+    for key in held {
+        select(&mut s, Tab::Graphics, Item::Option(key));
+        let (control, notice) = shown(&s);
+        assert!(matches!(control, Control::Fixed(_)) && notice.unwrap().contains("could not be switched off"));
+        assert!(!act(&mut s, Action::Press, Instant::now()), "{key}");
+    }
+    std::fs::remove_file(&s.path).unwrap();
+}
+
+#[test]
 fn dragging_menu_size_keeps_the_row_captured_through_redraw_and_release() {
     if !isolated(&[]) { return }
     let mut s = menu_with_options();
@@ -1183,7 +1337,9 @@ fn f10_never_shows_unloaded_dlss_frame_generation_as_active() {
     assert!(act(&mut s, Action::Release, now));
     select(&mut s, Tab::Graphics, kind);
     let (value, tag, notice, applies, ..) = shown(&s);
-    assert_eq!((value.as_str(), tag, notice, applies.as_str()), ("Auto (FSR)", None, None, "Now"));
+    assert_eq!((value.as_str(), tag, applies.as_str()), ("Auto (FSR)", None, "Now"));
+    let notice = notice.unwrap();
+    assert!(notice.contains("Auto uses FSR") && notice.contains("DLSS") && notice.contains("restart"));
 
     // DLSS warns as soon as it shows, before and after it is saved.
     assert!(act(&mut s, Action::Step(-1), now));

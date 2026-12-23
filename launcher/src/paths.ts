@@ -3,7 +3,7 @@ import { setNotice } from './feedback'
 import { t } from './i18n'
 import { refreshBindings } from './pages/keybinds'
 import { updateFactsBar } from './pages/play'
-import { refreshSaveSources } from './pages/saves'
+import { refreshSaveSources, rememberFolder } from './pages/saves'
 import { drawSettingsTabContent, flushPendingWrites } from './pages/settings'
 import { refreshPcChecks, refreshRuntimes } from './pages/system'
 import { refreshSettings, saveConfig } from './persistence'
@@ -81,20 +81,21 @@ async function refreshReady(): Promise<void> {
   }
 }
 
-function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<boolean> {
+// `allowed` is asked once more right before the setting is written.
+function changePath(key: keyof Paths | 'mfgUnlocker', value: string, allowed?: () => boolean): Promise<boolean> {
   if (state.updateInstalling || state.editingProfile) return Promise.resolve(false)
   // Blur starts validation before Open or the profile selector gets the click.
   // A profile swap must wait even for paths that have not reached saveConfig.
   const edit: CacheEdit | undefined = key === 'cacheDir' ? { value } : undefined
   if (edit) state.cacheEdit = edit
-  const saved = savePath(key, value, edit)
+  const saved = savePath(key, value, edit, allowed)
   if (edit) edit.saved = saved
   const pending = state.pendingPaths ??= new Set()
   pending.add(saved)
   return saved.finally(() => pending.delete(saved))
 }
 
-async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: CacheEdit): Promise<boolean> {
+async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: CacheEdit, allowed?: () => boolean): Promise<boolean> {
   const revision = state.updateRevision
   const previous = key === 'mfgUnlocker' ? state.config.launch.mfgUnlocker : state.config.paths[key]
   const original = el<HTMLInputElement>('path-' + key)
@@ -115,7 +116,17 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     }
     if (edit !== state.cacheEdit || revision !== state.updateRevision) return false
   }
+  // #4278: VODKA's own folder, picked by hand, is what a blank setting
+  // already uses. Keep it blank so the shader cache key does not change,
+  // also when it was saved before.
+  const bundled = key === 'shaderReplace' && value !== '' &&
+    await invoke<boolean>('is_bundled_shader_dir', { larpExe: state.config.paths.larpExe, path: value }).catch(() => false)
+  if (bundled) value = ''
   if (!(key === 'gameDir' && state.config.linux?.gameFile) && value === (edit ? state.config.paths.cacheDir : previous)) {
+    if (bundled) {
+      syncInput(value)
+      setNotice(t('This is VODKA’s bundled shader folder, already used when the setting is blank. The setting stays blank.'))
+    }
     if (edit) {
       syncInput(value)
       await refreshReady()
@@ -135,6 +146,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       await flushPendingWrites()
     }
     if (edit && edit !== state.cacheEdit) return false
+    if (allowed && !allowed()) return false
     if (revision !== state.updateRevision) {
       syncInput(key === 'mfgUnlocker' ? state.config.launch.mfgUnlocker : state.config.paths[key])
       return false
@@ -149,21 +161,9 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       state.bindingsLoading = false
       state.capturingBind = null
     }
-    if (reloadBindings && key !== 'gameDir') invalidateBindings()
+    if (key === 'bindings') invalidateBindings()
     if (key === 'mfgUnlocker') state.config.launch.mfgUnlocker = value
-    else if (!edit && key !== 'larpExe' && key !== 'gameDir') state.config.paths[key] = value
-    if (key === 'dataDir') {
-      state.saveSourcesRequest++
-      state.saveSources = null
-      if (state.tab === 'Saves') {
-        views.renderPane()
-        void refreshSaveSources()
-      } else if (state.firstRunPending) {
-        void refreshSaveSources().then(() => {
-          if (state.tab === 'Play' && state.firstRunPending) views.renderPane()
-        })
-      }
-    }
+    else if (!edit && key !== 'dataDir' && key !== 'larpExe' && key !== 'gameDir' && key !== 'shaderReplace') state.config.paths[key] = value
     syncInput(value)
     setNotice()
     const label = key === 'mfgUnlocker' ? t('Custom MFG DLL') : pathFields.find(f => f.key === key)?.label
@@ -176,25 +176,39 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
         state.cacheWrite = undefined
         if (!state.cacheEdit) syncInput(state.config.paths.cacheDir)
       }
-    } else if (key === 'larpExe' || key === 'gameDir') {
+    } else if (key === 'dataDir' || key === 'larpExe' || key === 'gameDir' || key === 'shaderReplace') {
+      // Staged: a failed write leaves the setting as it was.
       await saveConfig(label, { key, value, gameFile })
-      if (key === 'gameDir') invalidateBindings()
+      if (reloadBindings) invalidateBindings()
     } else await saveConfig(label)
     saved = true
+    if (bundled) setNotice(t('This is VODKA’s bundled shader folder, already used when the setting is blank. The setting stays blank.'))
     if (edit && (edit !== state.cacheEdit || revision !== state.updateRevision)) return false
 
     if (key === 'dataDir') {
+      if (previous) rememberFolder(previous)
+      state.savesExtra = null
+      state.saveSourcesRequest++
+      state.saveSources = null
+      if (state.tab === 'Saves') {
+        views.renderPane()
+        void refreshSaveSources()
+      } else if (state.firstRunPending) {
+        void refreshSaveSources().then(() => {
+          if (state.tab === 'Play' && state.firstRunPending) views.renderPane()
+        })
+      }
       state.settingsRequest++
       state.settingsLoaded = false
       state.vramObserved = undefined
       state.values = {}
       await refreshSettings()
       if (previous) {
-        setNotice(t('Data folder changed. Your saves remain in "{0}". Open Saves to import them here.', previous))
+        setNotice(t('Data folder changed. Your earlier saves remain in "{0}". You can switch back on the Saves page.', previous))
       }
     }
     if (reloadBindings) await refreshBindings()
-    if (key === 'gameDir') void refreshPcChecks(true)
+    if (key === 'gameDir' || key === 'shaderReplace') void refreshPcChecks(true)
     if (key === 'larpExe') {
       if (state.runtimeAuto?.active) void state.runtimeAuto.stop()
       if (state.coreMismatch) updateCoreMismatch(null)

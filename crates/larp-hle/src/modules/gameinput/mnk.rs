@@ -39,7 +39,7 @@ pub(crate) static CLOSING_INPUTS: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn closing_key(vk: u8, closing: u32) -> bool {
     match vk {
-        0x79 => closing & crate::settings::TOGGLE != 0,
+        _ if vk == super::menu_key() => closing & crate::settings::TOGGLE != 0,
         0x1b => closing & crate::settings::BACK != 0,
         _ => false,
     }
@@ -598,7 +598,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "RS", aliases: &[], label: "Look Behind (RS)", about: "Xbox Right Stick click.", default_text: "C, Mouse3" },
     ControlMeta { key: "Focus", aliases: &[], label: "Focus / Special (LS+RS)", about: "1-button LS + RS press simultaneously.", default_text: "CapsLock, Mouse4" },
     ControlMeta { key: "Menu", aliases: &[], label: "Pause / Menu (Start)", about: "Open pause menu.", default_text: "Esc" },
-    ControlMeta { key: "View", aliases: &[], label: "Map / View", about: "Sends the View button to open the map. For Quick Navigation, hold D-Pad Down and press Space to cycle cameras. Press F7 for first-person view.", default_text: "V" },
+    ControlMeta { key: "View", aliases: &[], label: "Map / View", about: "Sends the View button to open the map. For Quick Navigation, hold D-Pad Down and press Space to cycle cameras.", default_text: "V" },
     ControlMeta { key: "DpadUp", aliases: &[], label: "D-Pad Up (Phone)", about: "D-Pad Up / Cellphone.", default_text: "Up" },
     ControlMeta { key: "DpadDown", aliases: &[], label: "D-Pad Down", about: "Hold for Quick Navigation. Press Space while holding to cycle cameras.", default_text: "Down" },
     ControlMeta { key: "DpadLeft", aliases: &[], label: "D-Pad Left", about: "D-Pad Left / Vehicle Menu.", default_text: "Left" },
@@ -629,7 +629,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
 const DEFAULT_AIM_SENSITIVITY: f32 = 0.0015;
 
 const DEFAULT_BINDINGS_INI: &str = "\
-# Save to reload bindings while playing, or use F10 -> Key bindings.
+# Save to reload bindings while playing, or use Settings -> Key bindings.
 # Restart to change Enabled, NativeAim, MenuMouse or prompt icons.
 # Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F8 = auto-center, [/] = AimSensitivity
 Sensitivity = 0.135
@@ -851,7 +851,7 @@ impl FlightControls {
         let occupied = |vk, include_look| {
             // Host shortcuts and the sensitivity brackets run before gameplay sampling
             // or change modes. They cannot supply a reliable flight control.
-            if matches!(vk, 0x74..=0x77 | 0x79 | 0xDB | 0xDD) || super::is_perf_key(vk) {
+            if matches!(vk, 0x74 | 0x75 | 0x77 | 0xDB | 0xDD) || super::shortcut(vk) {
                 return true;
             }
             yaw.into_iter().chain([b.right_stick_mouse])
@@ -1170,12 +1170,18 @@ fn upsert_ini_key(text: &str, key_name: &str, aliases: &[&str], value: &str) -> 
     joined
 }
 
-fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+fn ensure_parent(path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    ensure_parent(path)?;
     let tmp = path.with_extension("ini.new");
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path)
@@ -1696,6 +1702,20 @@ pub(super) fn refresh_flight_keys() {
     CONFIG_REV.fetch_add(1, Release);
 }
 
+fn create_default_bindings(path: &Path) -> bool {
+    match ensure_parent(path).and_then(|_| crate::settings::save_ini(path, None, DEFAULT_BINDINGS_INI))
+    {
+        Ok(()) => {
+            tracing::info!(file = %path.display(), "mouse and keyboard: created default bindings.ini");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(file = %path.display(), "mouse and keyboard: could not create bindings.ini: {e}");
+            false
+        }
+    }
+}
+
 fn store() -> Option<&'static LiveStore> {
     STORE
         .get_or_init(|| {
@@ -1707,7 +1727,27 @@ fn store() -> Option<&'static LiveStore> {
                 tracing::info!("mouse and keyboard: off (LARP_MNK=0)");
                 return None;
             }
-            let (mut path, exists) = configured_path();
+            let (mut path, mut exists) = configured_path();
+            if !exists
+                && !create_default_bindings(&path)
+                && let Some(base) = fallback_base()
+            {
+                // An explicit override bypasses the normal search. Only seed a missing
+                // fallback. An existing profile must go through the usual read and parse.
+                let fallback = base.join("larp").join("bindings.ini");
+                match std::fs::metadata(&fallback) {
+                    Ok(meta) if meta.is_dir() => {} // Neither path is usable. Keep defaults in memory.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if create_default_bindings(&fallback) {
+                            path = fallback;
+                        }
+                    }
+                    _ => {
+                        path = fallback;
+                        exists = true;
+                    }
+                }
+            }
             let raw_text = if exists {
                 match std::fs::read_to_string(&path) {
                     Ok(s) => s,
@@ -1717,23 +1757,6 @@ fn store() -> Option<&'static LiveStore> {
                     }
                 }
             } else {
-                // Auto-create default bindings.ini so MnK works out of the box even
-                // without a pre-copied bindings.ini.
-                if let Err(e) = save_atomic(&path, DEFAULT_BINDINGS_INI) {
-                    if let Some(base) = fallback_base() {
-                        let fallback = base.join("larp").join("bindings.ini");
-                        if save_atomic(&fallback, DEFAULT_BINDINGS_INI).is_ok() {
-                            path = fallback;
-                            tracing::info!(file = %path.display(), "mouse and keyboard: created default bindings.ini");
-                        } else {
-                            tracing::warn!(file = %path.display(), "mouse and keyboard: could not create bindings.ini ({e}); using built-in defaults in memory");
-                        }
-                    } else {
-                        tracing::warn!(file = %path.display(), "mouse and keyboard: could not create bindings.ini ({e}); using built-in defaults in memory");
-                    }
-                } else {
-                    tracing::info!(file = %path.display(), "mouse and keyboard: created default bindings.ini");
-                }
                 DEFAULT_BINDINGS_INI.to_owned()
             };
             match parse_at_startup(&raw_text) {
@@ -1835,12 +1858,12 @@ impl BindingWatch {
 }
 
 #[cfg(test)]
-const BRACKET_TEST_CHILD: &str = "LARP_TEST_BRACKET_STEPS";
+const HOTKEY_TEST_CHILD: &str = "LARP_TEST_BINDING_HOTKEYS";
 
 fn watch_bindings() {
-    // Keep the isolated bracket test's external edit pending until the keypress.
+    // Keep external edits pending until the isolated hotkey tests press a key.
     #[cfg(test)]
-    if std::env::var_os(BRACKET_TEST_CHILD).is_some() {
+    if std::env::var_os(HOTKEY_TEST_CHILD).is_some() {
         return;
     }
     let worker = std::thread::Builder::new().name("bindings-watch".into()).spawn(move || {
@@ -1872,27 +1895,41 @@ fn watch_bindings() {
     }
 }
 
-// Merge F10 edits with the latest external save, even before it has been
+// Merge edits with the latest external save, even before it has been
 // debounced. Never publish a new snapshot if saving failed.
 fn save_edit(edit: impl FnOnce(&str) -> Result<String, String>) -> Result<PathBuf, String> {
     let live = store().ok_or("bindings.ini not active")?;
     let mut raw = live.raw_text.lock().unwrap_or_else(|e| e.into_inner());
-    let disk = match std::fs::read_to_string(&live.path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => raw.clone(),
-        Err(e) => return Err(e.to_string()),
-    };
+    let previous = crate::settings::read_ini(&live.path).map_err(|e| e.to_string())?;
+    let disk = previous.as_deref().unwrap_or(&raw);
     // Only expand the unchanged settings-only file that was loaded at boot.
     // An external editor may currently be writing a different, incomplete map.
-    let text = if disk == *raw && matches!(decode_bindings(&disk), Ok((_, false, _))) {
-        edit(&with_default_keys(&disk))?
+    let text = if disk == *raw && matches!(decode_bindings(disk), Ok((_, false, _))) {
+        edit(&with_default_keys(disk))?
     } else {
-        edit(&disk)?
+        edit(disk)?
     };
     let bindings = parse_bindings(&text, true)?;
-    save_atomic(&live.path, &text).map_err(|e| e.to_string())?;
+    // A launcher or editor can change the file while we prepare the edit.
+    // Keep an absent file distinct from the in-memory text used to rebuild it.
+    if previous.is_none() {
+        ensure_parent(&live.path).map_err(|e| e.to_string())?;
+    }
+    crate::settings::save_ini(&live.path, previous.as_deref(), &text).map_err(|e| e.to_string())?;
     live.publish(&mut raw, text, bindings);
     Ok(live.path.clone())
+}
+
+#[cfg(test)]
+pub(crate) fn block_binding_save(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    // Allow a fresh read but deny replacement of the destination.
+    std::fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .unwrap()
 }
 
 fn mutate_key(key_name: &str, aliases: &[&str], value: &str) -> Result<PathBuf, String> {
@@ -2145,7 +2182,21 @@ pub(crate) fn vehicle_auto_center_mode() -> AutoCenterMode {
 }
 
 pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathBuf, String> {
-    mutate_key("VehicleAutoCenter", &["vehicle_auto_center"], mode.as_str())
+    edit_vehicle_auto_center(|_| mode)
+}
+
+fn edit_vehicle_auto_center(
+    update: impl FnOnce(AutoCenterMode) -> AutoCenterMode,
+) -> Result<PathBuf, String> {
+    save_edit(|text| {
+        let current = parse_bindings(text, true)?.vehicle.auto_center;
+        Ok(upsert_ini_key(
+            text,
+            "VehicleAutoCenter",
+            &["vehicle_auto_center"],
+            update(current).as_str(),
+        ))
+    })
 }
 
 pub(crate) fn native_actions_enabled() -> bool {
@@ -2194,6 +2245,19 @@ pub(crate) fn auto_pad_layout_enabled() -> bool {
 
 pub(crate) fn set_auto_pad_layout(on: bool) -> Result<PathBuf, String> {
     mutate_key("AutoPadLayout", &["auto_pad_layout"], if on { "1" } else { "0" })
+}
+
+pub(crate) fn uses_key(vk: u8) -> bool {
+    let Some(Some(live)) = STORE.get() else { return false };
+    let b = live.bindings.lock().unwrap_or_else(|e| e.into_inner());
+    let n = &b.native_actions;
+    b.buttons.iter().any(|&(key, _)| key == vk)
+        || b.axes.iter().any(|keys| keys.contains(&vk))
+        || b.sprint.contains(&vk) || b.focus.contains(&vk)
+        || b.light_triggers.contains(&vk) || b.trigger_trim.iter().flatten().any(|&k| k == vk)
+        || [b.walk, b.horn, b.handbrake, b.aircraft_yaw_left, b.aircraft_yaw_right,
+            b.aircraft_gear, b.aircraft_fire, b.right_stick_mouse, n.headlights, n.quick_throw,
+            n.switch_shoulder, n.dive, n.vehicle_aim].contains(&vk)
 }
 
 pub(crate) fn format_binding(control_key: &str) -> String {
@@ -3714,8 +3778,16 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
                         tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
                     }
                     0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() => {
-                        let next = crate::vehicle::cycle_auto_center();
-                        let _ = set_vehicle_auto_center_mode(next);
+                        match edit_vehicle_auto_center(AutoCenterMode::cycled) {
+                            Ok(_) => tracing::info!(
+                                mode = vehicle_auto_center_mode().as_str(),
+                                "vehicle controls: camera auto-center cycled (F8)"
+                            ),
+                            Err(error) => tracing::warn!(
+                                %error,
+                                "mouse and keyboard: could not save VehicleAutoCenter"
+                            ),
+                        }
                     }
                     0xDB | 0xDD if crate::mouselook::captured() => {
                         let factor = if wparam == 0xDB { 1.0 / 1.15 } else { 1.15 };
@@ -3744,7 +3816,7 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // GetAsyncKeyState is physical, window messages are logical: with the
@@ -3932,6 +4004,51 @@ mod tests {
         assert_eq!(recovered.aim.sensitivity, Some(0.0012));
     }
 
+    #[test]
+    fn startup_keeps_existing_fallback_bindings() {
+        const CHILD: &str = "VODKA_TEST_FALLBACK_BINDINGS";
+        if let Some(base) = std::env::var_os(CHILD) {
+            let base = PathBuf::from(base);
+            assert_eq!(base.parent(), Some(std::env::temp_dir().as_path()));
+            let path = base.join("larp").join("bindings.ini");
+            assert_eq!(bindings_path(), Some(path));
+            assert_eq!(format_binding("MoveUp"), "Z");
+            assert_eq!(load_bindings().unwrap().axes[5], vec![b'Z']);
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!("vodka-fallback-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let fallback = root.join("larp").join("bindings.ini");
+        std::fs::create_dir(root.join("larp")).unwrap();
+        let original = "# custom profile\r\nMoveUp = Z\r\n";
+        std::fs::write(&fallback, original).unwrap();
+        // A regular file in place of the parent makes the override unwritable.
+        std::fs::write(root.join("blocked"), "").unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "modules::gameinput::mnk::tests::startup_keeps_existing_fallback_bindings",
+            ])
+            .env(CHILD, &root)
+            .env("LARP_MNK", "1")
+            .env(
+                "LARP_MNK_BINDINGS",
+                root.join("blocked").join("bindings.ini"),
+            )
+            .env("LARP_DATA_DIR", &root)
+            .output()
+            .unwrap();
+        let saved = std::fs::read_to_string(&fallback).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(saved == original, "startup replaced the fallback profile");
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && output.contains("1 passed"),
+            "{output}"
+        );
+    }
+
     // Run in a child so the process-wide store and watcher use a private file.
     #[test]
     fn watch_external_saves() {
@@ -3982,6 +4099,27 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "MoveUp = S\nAutoPadLayout = 1\n");
         set_auto_pad_layout(false).unwrap();
         assert!(!auto_pad_layout_enabled());
+
+        // An external writer can replace or create the file after F10 reads it.
+        let external = "MoveUp = Z\nAimSensitivity = 0.0012\n";
+        for missing in [false, true] {
+            if missing {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let result = save_edit(|text| {
+                std::fs::write(&path, external).unwrap();
+                Ok(upsert_ini_key(text, "MoveUp", &[], "T"))
+            });
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+            assert!(result.is_err());
+            assert_ne!(forward(), vec![b'T']);
+        }
+        // Retrying against the latest file keeps the new key.
+        set_aim_sensitivity(0.0016).unwrap();
+        assert_eq!(forward(), vec![b'Z']);
+        assert_eq!(format_binding("MoveUp"), "Z");
+        assert_eq!(aim_sensitivity(), 0.0016);
+
         std::fs::write(&path, "MoveUp = S\n").unwrap();
         set_aim_sensitivity(0.0014).unwrap();
         assert_eq!(forward(), vec![b'S']);
@@ -3991,13 +4129,12 @@ mod tests {
         assert!(!saved.contains("AutoPadLayout"));
         // Block the atomic save and check that neither the live hook nor the
         // thread-local cache sees the failed edit.
-        let temp = path.with_extension("ini.new");
-        std::fs::create_dir(&temp).unwrap();
+        let blocker = block_binding_save(&path);
         assert!(set_auto_pad_layout(true).is_err());
         assert!(!auto_pad_layout_enabled());
         let result = set_aim_sensitivity(0.002);
         let step = step_aim_sensitivity(1.15);
-        std::fs::remove_dir(temp).unwrap();
+        drop(blocker);
         assert!(result.is_err());
         assert!(step.is_err());
         assert_eq!(aim_sensitivity(), 0.0014);
@@ -4060,12 +4197,7 @@ mod tests {
 
     #[test]
     fn bracket_steps_round_trip_at_low_sensitivity() {
-        // The live store and sensitivity are process-wide. Use a fresh store
-        // and a private bindings.ini for the actual hotkey/save/reload path.
-        if std::env::var_os(BRACKET_TEST_CHILD).is_some() {
-            let ini = PathBuf::from(std::env::var_os("LARP_MNK_BINDINGS").unwrap());
-            assert!(ini.starts_with(std::env::temp_dir()));
-            assert_eq!(bindings_path(), Some(ini.clone()));
+        with_hotkey_bindings(|ini| {
             let check = |expected: f32| {
                 assert_eq!(aim_sensitivity(), expected);
                 assert_eq!(crate::mouselook::sensitivity(), expected);
@@ -4107,16 +4239,35 @@ mod tests {
                 assert_eq!(aim_sensitivity(), 0.0014);
                 assert_eq!(crate::mouselook::sensitivity(), 0.0014);
             }
+        });
+    }
+
+    // The live store and camera settings are process-wide.
+    pub(crate) fn with_hotkey_bindings(check: impl FnOnce(PathBuf)) {
+        if let Some(dir) = std::env::var_os(HOTKEY_TEST_CHILD) {
+            let dir = PathBuf::from(dir);
+            assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
+            let ini = dir.join("bindings.ini");
+            assert_eq!(
+                std::env::var_os("LARP_MNK_BINDINGS").as_deref(),
+                Some(ini.as_os_str())
+            );
+            assert_eq!(bindings_path().as_ref(), Some(&ini));
+            check(ini);
             return;
         }
 
-        let dir = std::env::temp_dir().join(format!("vodka-brackets-{}", std::process::id()));
+        let current = std::thread::current();
+        let test = current.name().unwrap();
+        let name = test.rsplit("::").next().unwrap();
+        let dir = std::env::temp_dir().join(format!("vodka-hotkeys-{}-{name}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .args(["--exact", test, "--nocapture"])
             .env("LARP_MNK", "1")
             .env("LARP_MNK_BINDINGS", dir.join("bindings.ini"))
-            .env(BRACKET_TEST_CHILD, "1")
+            .env("LARP_DATA_DIR", &dir)
+            .env(HOTKEY_TEST_CHILD, &dir)
             .output()
             .unwrap();
         std::fs::remove_file(dir.join("bindings.ini")).unwrap();
@@ -5725,8 +5876,10 @@ mod tests {
         }
         assert_eq!(send(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize), Some(0));
         assert_eq!(send(wm::WM_MENUCHAR, 0), Some((wm::MNC_CLOSE as isize) << 16));
+        super::super::set_menu_key(0x73);
         for key in [0x0d, 0x09, 0x73] {
             assert_eq!(send(wm::WM_SYSKEYDOWN, key), None);
+            assert_eq!(send(wm::WM_SYSKEYUP, key), None);
         }
         assert!(menu_open());
         assert!(send(wm::WM_INPUT, 0).is_some());
@@ -5752,6 +5905,7 @@ mod tests {
         assert_eq!(menu::take_zoom_wheel(), 0);
         assert_eq!(menu::take_drag(), None);
         set_menu_open(false);
+        assert_eq!(send(wm::WM_SYSKEYDOWN, 0x73), None);
         assert_eq!(send(wm::WM_INPUT, 0), None);
         for (vk, up, param) in [(1, wm::WM_LBUTTONUP, 0), (6, wm::WM_XBUTTONUP, 2 << 16)] {
             assert!(!mouse_button_held(vk, 1 << vk));

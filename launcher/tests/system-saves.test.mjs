@@ -7,7 +7,7 @@ import { t } from '../src/i18n.ts'
 
 const names = ['esc', 'tx', 'renderSetup', 'renderHardware', 'renderSetupRow', 'renderRuntimeRow', 'renderRuntimes',
   'renderRuntimeBadgeHtml', 'runtimeDot', 'runSetupAction', 'applySetupFix', 'reviewSetupChange', 'applyAllSetupFixes', 'compactGpuName', 'formatBytes', 'larpRootDir',
-  'isBulkSetupFix', 'confirmSaveImport', 'confirmSaveRestore', 'slotCount', 'saveDate']
+  'isBulkSetupFix', 'confirmSaveImport', 'confirmUseFolder', 'confirmSaveRestore', 'slotCount', 'saveDate']
 const functions = statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name.text))
 assert.equal(functions.length, names.length)
 const script = launcherScript(functions.map(n => n.getText().replace(/^export /, '')).join('\n'))
@@ -28,6 +28,7 @@ function fixture() {
     t,
     selectedRuntimes: () => ({ recommended: packages.slice(0, 1), optional: packages.slice(1), verified: 1, pending: [] }),
     confirmChange: (heading, body, action) => ({ heading, body, action }),
+    confirmAction: (heading, body, action) => ({ heading, body, action }),
   }
   runInNewContext(script, s)
   return s
@@ -124,6 +125,10 @@ test('confirmation shows exact slot identities, age, escaping and the scope of r
   assert.match(fresh.body, /No current slots will be replaced/)
   const restore = s.confirmSaveRestore({ slots: 1, created: 1, id: 'restore & undo' })
   assert.match(restore.body, /1 slot[^]*restore &amp; undo[^]*replaces all current saves/)
+  const use = s.confirmUseFolder('C & D', { slots: 1, newest: 1712345500 }, { dataDir: '<other>', slots: 2, newest: 1712345000 })
+  assert.match(use.body, /In use now[^]*C &amp; D[^]*1 slot[^]*After switching[^]*&lt;other&gt;[^]*2 slots[^]*Nothing is copied or moved/)
+  assert.ok(use.body.includes(s.saveDate(1712345500)) && use.body.includes(s.saveDate(1712345000)))
+  assert.match(s.confirmUseFolder('C', undefined, { dataDir: 'D', slots: 2, newest: 1 }).body, /In use now[^]*After switching/)
   for (const text of [body, fresh.body, restore.body]) {
     assert.doesNotMatch(text, /<user>/)
   }
@@ -147,6 +152,41 @@ test('PC Setup helper outcomes for a refused approval or a held lock are explain
   for (const outcome of ['busy', 'notApproved']) {
     assert.doesNotMatch(setupOutcomeText('pagefile', false, { outcome, code: null }).text, /could not be started/)
   }
+})
+
+test('the shader folder fix only clears the setting and says the old folder was kept', async () => {
+  const s = fixture()
+  const calls = []
+  s.invoke = async cmd => { calls.push(cmd) }
+  s.refreshPcChecks = () => {}
+  s.updateChrome = () => {}
+  s.setNotice = text => calls.push(text)
+  s.setupResults = {}
+  s.setupChecks = [{ id: 'shader-folder', status: 'bad', fix: 'Use bundled shaders' }]
+  s.changePath = async (key, value) => { calls.push([key, value].join('=')); return true }
+  await s.runSetupAction('setup-apply-all')
+  assert.ok(!calls.includes('shaderReplace='), 'never part of the bulk fix')
+  calls.length = 0
+  await s.runSetupAction('setup-shader-folder')
+  await s.runSetupAction('setup-fix', { dataset: { fix: 'shader-folder' } })
+  assert.equal(calls.length, 6)
+  for (const start of [0, 3]) {
+    assert.equal(calls.slice(start, start + 2).join(), 'check_bundled_shaders,shaderReplace=')
+    assert.match(calls[start + 2], /old folder was kept/)
+  }
+  // The pack is checked again at the click, before the setting changes.
+  calls.length = 0
+  s.setupResults = {}
+  s.invoke = async () => { throw 'The bundled shaders are not complete.' }
+  await s.runSetupAction('setup-shader-folder')
+  assert.deepEqual(calls, ['The bundled shaders are not complete.'])
+  // A failed write says so, with its reason.
+  calls.length = 0
+  s.setupResults = {}
+  s.invoke = async () => {}
+  s.changePath = async () => { s.notice = { text: 'Disk full' }; return false }
+  await s.runSetupAction('setup-shader-folder')
+  assert.deepEqual(calls, ['The shader folder setting was not changed. Disk full'])
 })
 
 test('PC fixes wait for automatic install cleanup only when taking the installation lock', async () => {

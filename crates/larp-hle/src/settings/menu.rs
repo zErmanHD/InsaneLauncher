@@ -202,6 +202,25 @@ fn act(s: &mut State, action: Action, now: Instant) -> bool {
     true
 }
 
+/// The shortcut always works for this session. An environment override
+/// selects the starting size without changing the player's saved preference.
+pub(crate) fn cycle_overlay() {
+    use larp_gpu::overlay::perf::{self, Size};
+    let mut guard = super::state();
+    let flushed = guard.as_mut().is_some_and(change::flush);
+    let next = Size::of(perf::size() as u32 + 1);
+    perf::set_size(next);
+    let Some(s) = guard.as_mut() else { return };
+    if flushed && let Some(index) = s.opts.iter().position(|o| o.def.key == "perf_overlay" && o.env.is_none()) {
+        // Off is the default. Saved as no choice, it leaves a profile that
+        // versions without this setting can still select.
+        change::change(s, index, (next != Size::Off).then_some(next as usize));
+    }
+    if s.menu.open {
+        view::refresh(s, Instant::now(), true);
+    }
+}
+
 fn output() -> (u32, u32) {
     super::RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).size
 }

@@ -69,7 +69,7 @@ const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 /// Vehicle ECS component table (`0x144db6340`) & tag manager (`0x1401a2a90`, `0x144efb330`):
-/// GTA VI checks `joaat("wheelchair")` (`0xb9c8d333`) in component `0x0d` (`+0x680` bitset)
+/// The game checks `joaat("wheelchair")` (`0xb9c8d333`) in component `0x0d` (`+0x680` bitset)
 /// 21 times in its own vehicle input dispatcher (`0x1412ae4e0`) to suppress driving controls.
 const VEH_COMP_STRIDE: usize = 0x0abb_dfe4;
 const VEH_COMP_MAP: usize = 0x0abb_dff0;
@@ -108,6 +108,14 @@ impl AutoCenterMode {
             0 => Self::Off,
             1 => Self::Auto,
             _ => Self::On,
+        }
+    }
+
+    pub(crate) const fn cycled(self) -> Self {
+        match self {
+            Self::Auto => Self::Off,
+            Self::Off => Self::On,
+            Self::On => Self::Auto,
         }
     }
 
@@ -179,35 +187,9 @@ fn should_bypass_auto_center() -> bool {
     should_bypass_auto_center_at(mode, LAST_MOUSE_MOVE_US.load(Ordering::Relaxed), now_us())
 }
 
-/// Updates the live vehicle camera auto-center mode (`F10 -> Controls`).
+/// Updates the live vehicle camera auto-center mode after a bindings change.
 pub fn set_auto_center_mode(mode: AutoCenterMode) {
     AUTO_CENTER_MODE.store(mode as u8, Ordering::Release);
-}
-
-/// Cycles vehicle camera auto-center mode live (`F8`: `auto -> off -> on -> auto`).
-pub fn cycle_auto_center() -> AutoCenterMode {
-    let mut cur = AUTO_CENTER_MODE.load(Ordering::Acquire);
-    let next = loop {
-        let next_mode = match AutoCenterMode::from_u8(cur) {
-            AutoCenterMode::Auto => AutoCenterMode::Off,
-            AutoCenterMode::Off => AutoCenterMode::On,
-            AutoCenterMode::On => AutoCenterMode::Auto,
-        };
-        match AUTO_CENTER_MODE.compare_exchange_weak(
-            cur,
-            next_mode as u8,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => break next_mode,
-            Err(observed) => cur = observed,
-        }
-    };
-    tracing::info!(
-        mode = next.as_str(),
-        "vehicle controls: camera auto-center cycled (F8)"
-    );
-    next
 }
 
 thread_local! {
@@ -486,7 +468,7 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
     }
 }
 
-/// Whether GTA VI's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
+/// Whether the game's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
 /// camera director is currently active.
 pub fn is_cinematic_camera_active() -> bool {
     static LAST: AtomicBool = AtomicBool::new(false);
@@ -773,6 +755,8 @@ unsafe fn vehicle_model_type(veh: u64) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::gameinput::mnk;
+    use std::fs;
 
     fn write_u64(buf: &mut [u8], off: usize, val: u64) {
         buf[off..off + 8].copy_from_slice(&val.to_ne_bytes());
@@ -797,6 +781,77 @@ mod tests {
         assert_eq!(classify_driver_seat(Some(99), || unreachable!()), Seat::Driver);
     }
 
+    fn press_f8(hooked: bool) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+        AC_HOOKED.store(hooked, Ordering::Release);
+        let _ = mnk::window_message(std::ptr::null_mut(), WM_KEYDOWN, 0x77, 0);
+    }
+
+    fn assert_auto_center(expected: AutoCenterMode) {
+        let live = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Acquire));
+        assert_eq!(live, expected);
+        assert_eq!(mnk::vehicle_auto_center_mode(), expected);
+        assert_eq!(should_bypass_auto_center(), expected == AutoCenterMode::Off);
+    }
+
+    #[test]
+    fn f8_keeps_the_camera_and_f10_in_sync_when_saving_fails() {
+        mnk::tests::with_hotkey_bindings(|ini| {
+            let saved = fs::read_to_string(&ini).unwrap();
+            let blocker = mnk::block_binding_save(&ini);
+            press_f8(true);
+            drop(blocker);
+            let mut permissions = fs::metadata(&ini).unwrap().permissions();
+            let original = permissions.clone();
+            permissions.set_readonly(true);
+            fs::set_permissions(&ini, permissions).unwrap();
+            press_f8(true);
+            fs::set_permissions(&ini, original).unwrap();
+            assert_auto_center(AutoCenterMode::Auto);
+            assert_eq!(fs::read_to_string(&ini).unwrap(), saved);
+
+            for (mode, setting) in [
+                (AutoCenterMode::Off, "VehicleAutoCenter = off"),
+                (AutoCenterMode::On, "VehicleAutoCenter = on"),
+                (AutoCenterMode::Auto, "VehicleAutoCenter = auto"),
+            ] {
+                press_f8(true);
+                assert_auto_center(mode);
+                let text = fs::read_to_string(&ini).unwrap();
+                assert!(
+                    text.lines().any(|line| line == setting),
+                    "missing {setting}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn f8_cycles_the_latest_valid_edit_before_the_watcher_runs() {
+        mnk::tests::with_hotkey_bindings(|ini| {
+            let edited = "MoveUp = S\nvehicle_auto_center = off\n";
+            fs::write(&ini, edited).unwrap();
+            assert_auto_center(AutoCenterMode::Auto);
+            // Without the camera hook, F8 is not VODKA's key.
+            press_f8(false);
+            assert_auto_center(AutoCenterMode::Auto);
+            assert_eq!(fs::read_to_string(&ini).unwrap(), edited);
+
+            press_f8(true);
+            assert_auto_center(AutoCenterMode::On);
+            assert_eq!(
+                fs::read_to_string(&ini).unwrap(),
+                "MoveUp = S\nVehicleAutoCenter = on\n"
+            );
+
+            let invalid = "MoveUp = S\nVehicleAutoCenter = invalid\n";
+            fs::write(&ini, invalid).unwrap();
+            press_f8(true);
+            assert_auto_center(AutoCenterMode::On);
+            assert_eq!(fs::read_to_string(ini).unwrap(), invalid);
+        });
+    }
+
     #[test]
     fn auto_center_mode_delays_for_1_5s_and_cycles() {
         assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200));
@@ -812,10 +867,9 @@ mod tests {
             1_000_000,
             2_500_000
         ));
-        AUTO_CENTER_MODE.store(AutoCenterMode::On as u8, Ordering::SeqCst);
-        assert_eq!(cycle_auto_center(), AutoCenterMode::Auto);
-        assert_eq!(cycle_auto_center(), AutoCenterMode::Off);
-        assert_eq!(cycle_auto_center(), AutoCenterMode::On);
+        assert_eq!(AutoCenterMode::On.cycled(), AutoCenterMode::Auto);
+        assert_eq!(AutoCenterMode::Auto.cycled(), AutoCenterMode::Off);
+        assert_eq!(AutoCenterMode::Off.cycled(), AutoCenterMode::On);
     }
 
     #[test]

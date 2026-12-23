@@ -39,6 +39,10 @@ pub(super) fn waits_for_start(s: &State, opt: &Opt, saved: Pick) -> bool {
 }
 
 pub(super) fn effective(s: &State, opt: &Opt) -> Option<f64> {
+    // A shortcut can change the session even if the file was locked.
+    if opt.def.target == Target::PerfOverlay && s.menu.shown_index(Item::Option(opt.def.key)).is_none() {
+        return Some(larp_gpu::overlay::perf::size() as u32 as f64);
+    }
     if let Some((_, value)) = opt.env {
         return Some(value);
     }
@@ -61,7 +65,9 @@ impl Steps {
     pub fn option(s: &State, opt: &Opt) -> Self {
         let def = opt.def;
         let mut order = catalog::order(def);
-        order.retain(|&i| !hidden(def, i));
+        order.retain(|&i| !hidden(def, i)
+            && (!shortcut_conflict(def, Some(def.choices[i].value))
+                || effective(s, opt) == Some(def.choices[i].value)));
         let at = effective(s, opt).and_then(|v| order.iter().enumerate()
             .min_by(|&(_, &a), &(_, &b)| {
                 (def.choices[a].value - v).abs().total_cmp(&(def.choices[b].value - v).abs())
@@ -81,12 +87,21 @@ impl Steps {
     }
 }
 
+fn shortcut_conflict(def: &Setting, value: Option<f64>) -> bool {
+    use crate::modules::gameinput::{is_perf_key, menu_key, mnk};
+    // A reset restores the host shortcut even if it shadows an existing action.
+    let (Target::PanelKey(_), Some(value)) = (def.target, value) else { return false };
+    let vk = value as u8;
+    vk != 0 && ((def.key == "menu_key" && is_perf_key(vk))
+        || (def.key == "panel_key" && menu_key() == vk)
+        || (vk != 0x79 && mnk::uses_key(vk)))
+}
+
 fn previews(def: &Setting) -> bool {
-    matches!(
+    def.key == "panel_key" || matches!(
         def.target,
         Target::FirstPersonFov
             | Target::PanelScale
-            | Target::PanelKey
             | Target::ColorFilter
             | Target::NeuralDetail
             | Target::NeuralStabilize
@@ -109,7 +124,7 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
         Item::Option(key) => {
             let Some(opt) = option(s, key) else { return false };
             let kind = catalog::kind(opt.def);
-            if opt.env.is_some() || kind == catalog::Kind::Fixed {
+            if opt.env.is_some() || opt.held().is_some() || kind == catalog::Kind::Fixed {
                 return false;
             }
             (Steps::option(s, opt), kind == catalog::Kind::Switch)
@@ -196,14 +211,21 @@ pub(super) fn first_person(s: &mut State) {
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
-    if opt.env.is_some() || to.is_some_and(|i| hidden(opt.def, i)) {
+    if opt.env.is_some() || opt.held().is_some() || to.is_some_and(|i| hidden(opt.def, i)) {
         return;
     }
     s.menu.status = None;
     if opt.wanted == to {
+        if previews(opt.def) || opt.def.target == Target::PerfOverlay {
+            ours(opt.def, opt.written());
+        }
+        return;
+    }
+    if shortcut_conflict(opt.def, to.map(|i| opt.def.choices[i].value)) {
         if previews(opt.def) {
             ours(opt.def, opt.written());
         }
+        s.menu.report(Err("That key is already in use.".into()), "");
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
@@ -214,10 +236,19 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
             ours(def, opt.written());
         }
         s.menu.report(Err("Could not save settings.ini. Check file access and try again.".into()), "");
-        tracing::warn!(path = %s.path.display(), %e, "settings: menu choice not saved");
+        if def.target == Target::PerfOverlay {
+            static NOTE: std::sync::Once = std::sync::Once::new();
+            NOTE.call_once(|| tracing::warn!(path = %s.path.display(), %e, "Could not save the performance overlay mode"));
+        } else {
+            tracing::warn!(path = %s.path.display(), %e, "settings: menu choice not saved");
+        }
         return;
     }
     opt.wanted = to;
+    if def.target == Target::RawReflections {
+        crate::settings::note_raw(opt);
+    }
+    larp_gpu::settings_applied();
     let report = framegen::report(s, def.key);
     let later = waits_for_start(s, &s.opts[o], to);
     let opt = &mut s.opts[o];

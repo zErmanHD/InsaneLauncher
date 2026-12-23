@@ -394,6 +394,9 @@ pub(crate) struct Pressure {
 pub(crate) struct Sample {
     /// Refusals remaining after accounting for an increase in the pool budget.
     pub(crate) refused: u64,
+    /// Whether the budget would have grown for them if the PC itself were not
+    /// short of memory: the card has room, so the nearest textures stay whole.
+    pub(crate) ram_held: bool,
     /// The pool's use in thousandths of its budget.
     pub(crate) pool_milli: u64,
     card: CardPressure,
@@ -456,7 +459,11 @@ impl Pressure {
         if self.since_lower != u32::MAX && self.since_lower.is_multiple_of(bounce_frames) {
             self.bounces = self.bounces.saturating_sub(1);
         }
-        let floor = if s.refused > 0 { MOST_PRESSURE } else { s.card.floor() };
+        let floor = match s.refused {
+            0 => s.card.floor(),
+            _ if s.ram_held => s.card.floor().max(CARD_OVER),
+            _ => MOST_PRESSURE,
+        };
         if self.level < floor {
             self.calm = 0;
             self.hot += 1;
@@ -575,31 +582,42 @@ pub(crate) fn pressure_tick(frame: u64) {
     let refused = delta.budget.saturating_add(delta.space);
     // Without a usable budget, keep the pool size and count real refusals.
     let valid_card = pressure_figures(card);
-    let next_budget = valid_card
-        .and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
+    let (next_budget, held) = valid_card
+        .map_or((None, false), |f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
+    // An allocation the arena has no space for needs the full relief.
+    let ram_held = held && delta.space == 0;
     let pressure = sample.pressure();
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
-    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card: pressure }) {
+    let changed = p.step(Sample { refused: shortage, ram_held, pool_milli, card: pressure });
+    let level = p.level;
+    if changed.is_some() {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+    }
+    if let Some(f) = card {
+        window.world.sample(f, level);
+    }
+    let periodic = window.observe(frame, card, refused);
+    drop(g);
+    if changed.is_some() {
         tracing::info!(
+            budget_refused_total = budget_total,
+            space_refused_total = space_total,
+            memory = %crate::hostmem::snapshot(),
+            cause = ?pressure,
             level,
             pool_mb = used >> 20,
             budget_mb = budget >> 20,
             refused,
             shortage,
+            ram_held,
             card_over = pressure.floor() != 0,
             card_over_budget = pressure == CardPressure::OverBudget,
             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
         );
     }
-    if let Some(f) = card {
-        window.world.sample(f, p.level);
-    }
-    if let Some((f, interval)) = window.observe(frame, card, refused) {
-        let level = p.level;
-        drop(g);
+    if let Some((f, interval)) = periodic {
         interval.world.publish();
         summary(level, used, budget, refused, f, interval);
     }
@@ -848,23 +866,40 @@ impl Look {
     }
 
     fn room(&self, f: Figures) -> u64 {
+        self.room_under(f, Self::copy_cap(f), crate::ownedslab::reserved())
+    }
+
+    fn room_under(&self, f: Figures, cap: u64, reserved: u64) -> u64 {
+        let slabs = reserved.saturating_sub(self.slabs);
+        cap.saturating_sub(f.used).saturating_sub(self.placed).saturating_sub(slabs)
+    }
+
+    fn copy_cap(f: Figures) -> u64 {
         static RESERVE: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
             std::env::var("LARP_COPY_ADMIT_RESERVE_MB").ok()?.trim().parse::<u64>().ok()
                 .map(|mib| mib.saturating_mul(1 << 20))
         });
         // Keep the configured floor through loading and pauses. Only stack
         // reserves for live features, reading published state under LOOK.
-        let cap = if RESERVE.is_some() {
+        if RESERVE.is_some() {
             copy_placement_cap(f.budget, upscaler_on(), 0, *RESERVE)
         } else {
             let rr = crate::dlss::rr_resident();
             let fg = crate::dlssfg::reserved_generated_each().max(crate::xefg::reserved_generated_each());
             let features = feature_reserve_bytes(rr, crate::dlss::nr::reserve_active(), fg, crate::framewarp::reserve_active());
             copy_placement_cap(f.budget, upscaler_on() || crate::xefg::presents(), features, None)
-        };
-        let slabs = crate::ownedslab::reserved().saturating_sub(self.slabs);
-        cap.saturating_sub(f.used).saturating_sub(self.placed).saturating_sub(slabs)
+        }
     }
+}
+
+/// Report the mover's own sample and charges, which can differ from a
+/// fresh DXGI reading. Never refresh the sample or reset placement here.
+pub(crate) fn copy_admission_mb() -> Option<[u64; 3]> {
+    let look = *LOOK.try_lock().ok()?;
+    let f = pressure_figures(look.figures)?;
+    let cap = Look::copy_cap(f);
+    let room = look.room_under(f, cap, crate::ownedslab::reserved());
+    Some([f.used >> 20, cap >> 20, room >> 20])
 }
 
 const NR_ROOM: u64 = 768 << 20;
@@ -1001,7 +1036,7 @@ fn cached_tight_budget(cache: &OnceLock<bool>, sample: impl FnOnce() -> Option<F
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+pub(crate) const SHARE_UNDER: u64 = 10 << 30;
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -1307,6 +1342,20 @@ mod tests {
     }
 
     #[test]
+    fn a_clear_card_can_still_have_no_room_for_copy_promotion() {
+        let budget = 7133 << 20;
+        let f = Figures { budget, system: 8 * GIB, used: 6200 << 20 };
+        let cap = copy_placement_cap(budget, true, 0, None);
+        let look = Look { placed: 8 << 20, slabs: 32 << 20, ..Look::default() };
+        assert!(f.used < f.base_target());
+        assert_eq!(cap >> 20, 4938);
+        assert_eq!(look.room_under(f, cap, 32 << 20), 0);
+        let f = Figures { used: cap - (64 << 20), ..f };
+        assert_eq!(look.room_under(f, cap, 48 << 20), 40 << 20);
+        assert_eq!(look.room_under(f, cap, 16 << 20), 56 << 20);
+    }
+
+    #[test]
     fn cards_with_room_place_as_before_with_the_upscaler_on() {
         for budget in [SHARE_UNDER, 15 * GIB, 16 * GIB, 22 * GIB, 24 * GIB] {
             assert_eq!(placement_cap(budget, true), budget / 10 * 8, "budget {} MB", budget >> 20);
@@ -1339,8 +1388,8 @@ mod tests {
     }
 
     // LarpCity PR #5691: the streaming pressure.
-    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card: CardPressure::Clear };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card: CardPressure::Clear };
+    const PRESSED: Sample = Sample { refused: 1000, ram_held: false, pool_milli: 1000, card: CardPressure::Clear };
+    const CALM: Sample = Sample { refused: 0, ram_held: false, pool_milli: 700, card: CardPressure::Clear };
     const OVER_TARGET: Sample = Sample { card: CardPressure::Margin, ..CALM };
 
     fn first_pressure(f: Figures) -> CardPressure {
@@ -1430,6 +1479,20 @@ mod tests {
         let covered = shortage(102, 0, 4 * GIB, Some(4 * GIB + (32 << 20)));
         let over = Sample { refused: covered, card: CardPressure::Margin, ..PRESSED };
         assert_eq!(run(&mut p, over, RAISE_FRAMES * MOST_PRESSURE), [CARD_OVER]);
+    }
+
+    /// The PC short of memory keeps the pool from growing. With room on the
+    /// card that thins what is far, never what stands in front of the camera.
+    #[test]
+    fn refusals_held_by_the_pcs_memory_leave_the_nearest_textures_whole() {
+        let held = Sample { ram_held: true, ..PRESSED };
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, held, 10_000), [1, CARD_OVER]);
+        assert_eq!(adaptive_drop(p.level, 3), 0);
+        // The card's own pressure and refusals nothing would have absorbed still count.
+        assert_eq!(run(&mut p, Sample { card: CardPressure::OverBudget, ..held }, 1000), [3, 4]);
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, PRESSED, 1000), [1, 2, 3, 4]);
     }
 
     #[test]
@@ -1760,7 +1823,7 @@ mod tests {
     }
 
     /// A full pool with nothing refused; `card` says what the card reports.
-    const FULL: Sample = Sample { refused: 0, pool_milli: 950, card: CardPressure::Clear };
+    const FULL: Sample = Sample { refused: 0, ram_held: false, pool_milli: 950, card: CardPressure::Clear };
 
     #[test]
     fn a_full_pool_with_confirmed_room_recovers_faster_as_lowerings_hold() {

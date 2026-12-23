@@ -80,6 +80,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/amd_branches.rs"),
         include_str!("emit/bitcode/opt/guarded.rs"),
         include_str!("emit/bitcode/tails.rs"),
+        include_str!("emit/bitcode/opt/values.rs"),
+        include_str!("emit/bitcode/opt/values/audit.rs"),
         // A single-wave compute group with a divergent loop barrier can need
         // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),
@@ -250,6 +252,9 @@ mod sources_completeness_tests {
             if rel.starts_with("emit/by_hash/")
                 || rel == "emit/sites/table.rs"
                 || rel.ends_with("_tests.rs")
+                // rr-raw:begin
+                || rel.ends_with("/rr_raw.rs")
+                // rr-raw:end
                 || rel.ends_with("/tests.rs")
             {
                 continue;

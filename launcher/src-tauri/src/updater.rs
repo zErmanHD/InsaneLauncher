@@ -499,7 +499,7 @@ fn download_verified_zip(
         info.asset_size,
     );
     let mut response = retry_interrupted_get(|| client.get(asset_url).send())
-        .context("Downloading vodka-win64.zip")?;
+        .context("Downloading insane-win64.zip")?;
     ensure!(
         response.status().is_success(),
         "Update download returned HTTP {}",

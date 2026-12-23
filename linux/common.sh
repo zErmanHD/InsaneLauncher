@@ -91,7 +91,7 @@ proton_epoch() {
 # HadesX23 (VODKA #1103) recommends GE-Proton 11-16 or newer. Compare
 # versions across all Steam installs before choosing a fallback.
 find_proton() {
-    local steam candidate name major minor best_major=-1 best_minor=-1
+    local steam candidate name major minor patch best_major=-1 best_minor=-1 best_patch=0
     local best='' experimental='' unversioned='' cachyos=''
     local exp_epoch=-1 cachyos_epoch=-1 epoch=0
     if [[ -n ${PROTONPATH:-} ]]; then
@@ -105,13 +105,18 @@ find_proton() {
         for candidate in "$steam"/compatibilitytools.d/GE-Proton*; do
             [[ -f $candidate/proton && -x $candidate/proton ]] || continue
             name=${candidate##*/}
-            if [[ $name =~ ^GE-Proton([0-9]+)-([0-9]+)($|[-.]) ]]; then
+            # Only a trailing .N identifies a patch. Keep other suffixes tied.
+            if [[ $name =~ ^GE-Proton([0-9]+)-([0-9]+)($|[.]([0-9]+)$|[-.]) ]]; then
                 major=$((10#${BASH_REMATCH[1]}))
                 minor=$((10#${BASH_REMATCH[2]}))
-                if ((major > best_major || (major == best_major && minor > best_minor))); then
+                patch=$((10#${BASH_REMATCH[4]:-0}))
+                if ((major > best_major ||
+                     (major == best_major && minor > best_minor) ||
+                     (major == best_major && minor == best_minor && patch > best_patch))); then
                     best=$candidate
                     best_major=$major
                     best_minor=$minor
+                    best_patch=$patch
                 fi
             elif [[ -z $unversioned ]]; then
                 unversioned=$candidate

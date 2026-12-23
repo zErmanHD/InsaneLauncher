@@ -757,7 +757,7 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
 
 pub fn format_ini(b: &Bindings) -> String {
     let mut out = String::new();
-    out.push_str("# Edit while the game is closed, or live via F10 -> Key bindings.\n");
+    out.push_str("# Edit while the game is closed, or live via Settings -> Key bindings.\n");
     out.push_str("# Multiple keys for one button are separated by commas. Mouse1 = left, Mouse2 = right.\n");
     out.push_str(&format!(
         "# These actions accept only one key each: {}\n",
@@ -765,7 +765,7 @@ pub fn format_ini(b: &Bindings) -> String {
     ));
     out.push_str("# A-Z, 0-9, named keys (CapsLock, Shift, Ctrl, Alt, Mouse1..5, WheelUp/WheelDown, F1..F12,\n");
     out.push_str("# Num0..Num9, Arrows), or Windows virtual key codes such as 0xA2.\n");
-    out.push_str("# Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F7 = first-person, F8 = auto-center, [/] = AimSensitivity\n");
+    out.push_str("# Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F8 = auto-center, [/] = AimSensitivity\n");
     out.push_str("# Enabled = 0 disables Insane's mouse and keyboard input.\n");
     out.push_str(&format!("Enabled = {}\n", u8::from(b.enabled)));
     out.push_str(&format!("Sensitivity = {}\n", b.sensitivity));
@@ -877,6 +877,47 @@ pub fn load(path: &Path) -> Result<BindingsPayload> {
     })
 }
 
+fn matches_shortcut(name: &str, vk: u8, key: &str) -> bool {
+    key.eq_ignore_ascii_case(name) || key.strip_prefix("0x").is_some_and(|hex| u8::from_str_radix(hex, 16) == Ok(vk))
+}
+
+pub fn check_assigned_keys(path: &Path, changes: &settings::Values) -> Result<()> {
+    let Some(bindings) = load(path)?.bindings else { return Ok(()) };
+    for def in settings::SETTINGS {
+        let Some(value) = changes.get(def.key) else { continue };
+        if !matches!(def.key, "menu_key" | "panel_key" | "first_person_key") { continue }
+        let name = value.as_str();
+        if matches!(name, settings::DEFAULT | "off" | "f10") { continue }
+        if let Some(index) = def.choice_index(name) {
+            let vk = def.choices[index].value as u8;
+            ensure!(!bindings.keys.values().flatten().any(|k| matches_shortcut(name, vk, k)),
+                "That key is already in use.");
+        }
+    }
+    Ok(())
+}
+
+/// Reject newly assigned shortcut collisions while allowing unrelated edits
+/// to an older file that already contains a shadowed binding.
+pub fn check_shortcuts(path: &Path, data_dir: &Path, next: &Bindings) -> Result<()> {
+    let values = settings::load(data_dir)?;
+    let original = load(path)?.bindings.unwrap_or_default();
+    for def in settings::SETTINGS {
+        let Some(default) = def.target.layer_default() else { continue };
+        if !matches!(def.key, "menu_key" | "panel_key" | "first_person_key") { continue }
+        let name = values.get(def.key).map_or(default, String::as_str);
+        if name == "off" { continue }
+        let code = def.choices[def.choice_index(name).unwrap()].value as u8;
+        let matches = |key: &String| matches_shortcut(name, code, key);
+        for (action, keys) in &next.keys {
+            if keys.iter().any(matches) && !original.keys.get(action).is_some_and(|old| old.iter().any(matches)) {
+                bail!("That key is already in use.");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Only accept the exact bytes loaded in the editor. A missing source can
 /// still be created in the fallback folder, but never over an existing file.
 pub fn edit(path: &Path, expected: &Source, bindings: Option<Bindings>) -> Result<BindingsPayload> {
@@ -954,6 +995,34 @@ mod tests {
 
     fn reset(path: &Path) -> Result<BindingsPayload> {
         edit(path, &load(path)?.source, None)
+    }
+
+    #[test]
+    fn shortcuts_check_named_and_hex_actions_both_ways() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        fs::write(&path, "MoveUp = 0x70\n").unwrap();
+        let changes = settings::Values::from([("menu_key".into(), "f1".into())]);
+        assert!(check_assigned_keys(&path, &changes).is_err());
+        settings::save(dir.path(), &changes).unwrap();
+        let mut next = Bindings::default();
+        next.keys.insert("MoveDown".into(), vec!["F1".into()]);
+        assert!(check_shortcuts(&path, dir.path(), &next).is_err());
+    }
+
+    #[test]
+    fn display_reset_restores_shortcuts_even_when_actions_use_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        fs::write(&path, "MoveUp = F9\nMoveDown = 0x76\n").unwrap();
+        let mut changes = settings::Values::from([
+            ("panel_key".into(), "f9".into()),
+            ("first_person_key".into(), "f7".into()),
+            ("frame_rate".into(), "default".into()),
+        ]);
+        assert!(check_assigned_keys(&path, &changes).is_err());
+        changes.values_mut().for_each(|v| *v = settings::DEFAULT.into());
+        check_assigned_keys(&path, &changes).unwrap();
     }
 
     #[test]

@@ -41,7 +41,7 @@
 //! The albedo, specular albedo and normals with roughness are the guides
 //! of DLSS Ray Reconstruction, made from the title's G-buffer
 //! ([`crate::rr::denoiser_guides`]); the camera is the view the temporal
-//! resolve's constants hold ([`crate::rr::view`]) and the projection made
+//! resolve's constants hold ([`note_view`]) and the projection made
 //! from the upscaler's field of view and planes.
 //!
 //! Not seen on a card that runs it (none was at hand when this was
@@ -402,6 +402,7 @@ pub(crate) struct Upscale {
 
 static UPSCALE: Mutex<Option<(Upscale, u64)>> = Mutex::new(None);
 static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
+static VIEW: Mutex<Option<(crate::rr::View, u64)>> = Mutex::new(None);
 
 pub(crate) fn note_upscale(upscale: Upscale) {
     if active() {
@@ -412,6 +413,14 @@ pub(crate) fn note_upscale(upscale: Upscale) {
 /// The spatial filter's half-resolution hit distance ([`FILTER`]'s `t1+7`).
 pub(crate) fn note_hit_distance(resource: usize) {
     *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
+}
+
+/// The camera in the temporal resolve's constants. Kept here by presented frame: Ray Reconstruction
+/// stamps its own by DLSS evaluations, of which FSR makes none.
+pub(crate) fn note_view(words: &[u32]) {
+    if let Some(view) = crate::rr::View::of_constants(words) {
+        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, crate::queue::presented() + 1));
+    }
 }
 
 /// The title textures the temporal resolve ([`RESOLVE`]) names, by their
@@ -546,8 +555,11 @@ fn record(list: &HostList, title: &Title, touched: &mut bool) -> Result<(), Stri
     if now.saturating_sub(seen) > FRESH_FRAMES {
         return Err(format!("the upscaler has not run in the last {FRESH_FRAMES} frames"));
     }
-    let fresh = now.saturating_sub(FRESH_FRAMES)..=now;
-    let view = crate::rr::view(&fresh).ok_or("the temporal resolve's camera not read")?;
+    let noted_view = *VIEW.lock().unwrap_or_else(|e| e.into_inner());
+    let view = noted_view
+        .filter(|(_, frame)| now.saturating_sub(*frame) <= FRESH_FRAMES)
+        .map(|(view, _)| view)
+        .ok_or("the temporal resolve's camera not read")?;
 
     // From here commands go into the list (copies of aliased inputs, the
     // guides' conversion, our passes).
@@ -581,7 +593,7 @@ fn record(list: &HostList, title: &Title, touched: &mut bool) -> Result<(), Stri
         .filter(|(_, frame)| now.saturating_sub(*frame) <= FRESH_FRAMES)
         .and_then(|(res, _)| host_texture(list, Some(res), "hit distance", 41, &mut held, false).ok());
 
-    let (albedo, specular, guide_normals) = crate::rr::denoiser_guides(list, render)?;
+    let (albedo, specular, guide_normals) = crate::rr::denoiser_guides(list, render, view)?;
     let targets = pass::targets(render)?;
     pass::pack(list, &targets, &pass::PackInputs { radiance: &radiance, hit: hit.as_ref(), normals: &guide_normals })?;
 

@@ -99,7 +99,7 @@
 mod prebuild;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -202,6 +202,56 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+// Slab usage can be zero for successful in-place builds. Remember actual
+// title builds instead, excluding our own empty top level and idle menus.
+static RECORDED_BUILD: AtomicBool = AtomicBool::new(false);
+
+// Diagnostic counter reports reset C_CALL_BUILDS and C_CALL_REHYDRATES.
+// A first request is durable evidence even if every job was refused.
+static FIRST_REQUEST: OnceLock<std::time::Instant> = OnceLock::new();
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Lighting {
+    Pending,
+    Healthy,
+    Warning(&'static str),
+}
+
+pub(crate) fn lighting() -> Lighting {
+    lighting_status(
+        off(),
+        matches!(READY.get(), Some(None)),
+        FIRST_REQUEST.get().map(std::time::Instant::elapsed),
+        RECORDED_BUILD.load(Ordering::Relaxed),
+    )
+}
+
+fn lighting_status(off: bool, failed: bool, requested: Option<std::time::Duration>, recorded: bool) -> Lighting {
+    if off {
+        Lighting::Warning("Ray tracing is turned off")
+    } else if recorded {
+        Lighting::Healthy
+    } else if failed || requested.is_some_and(|age| age >= std::time::Duration::from_secs(5)) {
+        Lighting::Warning("Ray tracing has not started")
+    } else {
+        Lighting::Pending
+    }
+}
+
+#[test]
+fn lighting_needs_setup_failure_or_unanswered_work() {
+    use std::time::Duration;
+    let early = Some(Duration::from_secs(4));
+    let late = Some(Duration::from_secs(5));
+    assert_eq!(lighting_status(false, false, None, false), Lighting::Pending);
+    assert_eq!(lighting_status(false, false, early, false), Lighting::Pending);
+    assert_eq!(lighting_status(false, false, late, true), Lighting::Healthy);
+    assert_eq!(lighting_status(true, false, None, false), Lighting::Warning("Ray tracing is turned off"));
+    for (failed, request) in [(true, None), (false, late)] {
+        assert_eq!(lighting_status(false, failed, request, false), Lighting::Warning("Ray tracing has not started"));
+    }
+}
+
 /// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
 fn off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
@@ -209,7 +259,7 @@ fn off() -> bool {
         let value = std::env::var("LARP_RT").unwrap_or_default();
         match value.trim().to_ascii_lowercase().as_str() {
             "off" => {
-                tracing::info!("host ray tracing: LARP_RT=off, rays trace against an empty TLAS");
+                tracing::warn!("LARP_RT=off: ray tracing is off. Rooms may look blue or white.");
                 true
             }
             "" | "hardware" => false,
@@ -2468,6 +2518,46 @@ fn live(list: u64) -> Arc<Live> {
     live_with(list, &LIVE, upload_live_tables)
 }
 
+/// Entries of a table that start outside the buffer their record holds: how
+/// many, and the first one's address. The instance pass ([`INSTANCES`]) puts
+/// these addresses in place of the title's, so a wrong one here gives a top level
+/// a bottom level that is not there. It is only said.
+#[derive(Default, Debug, PartialEq)]
+struct Outside {
+    count: usize,
+    first: u64,
+}
+
+impl Outside {
+    fn look(&mut self, at: u64, (from, to): (u64, u64)) {
+        if at < from || at >= to {
+            if self.count == 0 {
+                self.first = at;
+            }
+            self.count += 1;
+        }
+    }
+
+    /// Said for one table in half a minute at most.
+    fn say(&self, entries: u32) {
+        const EVERY_US: u64 = 30_000_000;
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if self.count == 0 {
+            return;
+        }
+        let now = crate::host::now_us().max(1);
+        let due = |said: u64| (said == 0 || now.saturating_sub(said) >= EVERY_US).then_some(now);
+        if SAID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, due).is_ok() {
+            tracing::warn!(
+                "host ray tracing: {} of {entries} bottom levels for top levels start outside the buffer that holds \
+                 them, the first at {:#x}",
+                self.count,
+                self.first
+            );
+        }
+    }
+}
+
 fn live_with(
     list: u64,
     cache: &std::sync::RwLock<LiveCache<Live>>,
@@ -2478,7 +2568,7 @@ fn live_with(
         return live;
     }
     let mut kept = cache.write().unwrap_or_else(|e| e.into_inner());
-    let (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited) = {
+    let (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited, outside) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some(live) = kept.get(at, list) {
@@ -2488,7 +2578,9 @@ fn live_with(
         let cap = m.as_ref().map_or(0, BTreeMap::len);
         let mut table: Vec<u64> = Vec::with_capacity(cap * 2);
         let mut offsets: Vec<u32> = Vec::with_capacity(cap);
-        let mut seen_bufs: crate::host::FastSet<usize> = crate::host::FastSet::default();
+        // (each buffer's card addresses: where it begins and ends)
+        let mut seen_bufs: crate::host::FastMap<usize, (u64, u64)> = crate::host::FastMap::default();
+        let mut outside = Outside::default();
         let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(32);
         let mut ranges: Vec<Arc<Range>> = Vec::with_capacity(cap);
         // Leases (prebuilt levels) and spans (reserved blocks) are each a
@@ -2520,9 +2612,13 @@ fn live_with(
                 table.push(a);
                 table.push(s.gpu);
                 offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
-                if seen_bufs.insert(s.resource.as_raw() as usize) {
+                let held = *seen_bufs.entry(s.resource.as_raw() as usize).or_insert_with(|| {
                     buffers.push(s.resource.clone());
-                }
+                    // SAFETY: plain queries of a live buffer.
+                    let (at, bytes) = unsafe { (s.resource.GetGPUVirtualAddress(), s.resource.GetDesc().Width) };
+                    (at, at + bytes)
+                });
+                outside.look(s.gpu, held);
                 if let Some(r) = &s.range {
                     ranges.push(r.clone());
                 }
@@ -2534,7 +2630,7 @@ fn live_with(
                 }
             }
         }
-        (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited)
+        (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited, outside)
     };
     let entries = (table.len() / 2) as u32;
     let gpu = upload(&table, &offsets);
@@ -2555,6 +2651,7 @@ fn live_with(
     let old = kept.put(at, live.list, live.clone());
     drop(kept);
     drop(old);
+    outside.say(entries);
     live
 }
 
@@ -3934,6 +4031,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         return;
     }
     let Some(ready) = ready() else { return };
+    if count != 0 {
+        FIRST_REQUEST.get_or_init(std::time::Instant::now);
+    }
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
@@ -4143,6 +4243,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         return;
     }
     let Some(ready) = ready() else { return };
+    if count != 0 {
+        FIRST_REQUEST.get_or_init(std::time::Instant::now);
+    }
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
@@ -6409,6 +6512,7 @@ fn record_jobs(
             }
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
+        RECORDED_BUILD.store(true, Ordering::Relaxed);
         // Also order the shared position/instance pool, counters, title scratch
         // and later title writes to inputs read here, including on rehydrate.
         let mut after = rt_barriers(scoped, destinations.chain(inputs)
@@ -8808,6 +8912,24 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
         }
     }
     h.finish()
+}
+
+#[cfg(test)]
+mod outside_tests {
+    use super::Outside;
+
+    #[test]
+    fn an_entry_outside_its_buffer_is_counted_and_the_first_kept() {
+        let mut found = Outside::default();
+        for at in [0x1000, 0x1fff] {
+            found.look(at, (0x1000, 0x2000));
+        }
+        assert_eq!(found, Outside::default());
+        for at in [0x2000, 0xfff, 0] {
+            found.look(at, (0x1000, 0x2000));
+        }
+        assert_eq!(found, Outside { count: 3, first: 0x2000 });
+    }
 }
 
 #[cfg(test)]

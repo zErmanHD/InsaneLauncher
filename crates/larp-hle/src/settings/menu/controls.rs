@@ -375,6 +375,9 @@ pub(super) fn exit_game() {
 }
 
 pub(super) fn bind(id: usize, vk: Option<u8>) -> Result<(), String> {
+    if vk.is_some_and(crate::modules::gameinput::shortcut) {
+        return Err("That key is used by a shortcut.".into());
+    }
     save(Id::Bind(id), || {
         let meta = mnk::CONTROLS.get(id).ok_or("unknown key binding")?;
         mnk::set_binding(meta.key, vk)
@@ -508,10 +511,9 @@ mod tests {
             assert_eq!(value, "0.00153");
             assert_eq!(fs::read_to_string(path).unwrap(), ini);
 
-            let blocker = path.with_extension("ini.new");
-            fs::create_dir(&blocker).unwrap();
+            let blocker = mnk::block_binding_save(path);
             assert!(reset(Id::AimSensitivity).is_err());
-            fs::remove_dir(blocker).unwrap();
+            drop(blocker);
             assert_eq!(mnk::aim_sensitivity(), 0.00153);
             fs::write(path, "MoveUp = bad key").unwrap();
             assert!(apply(Id::InvertY, 1).is_err());

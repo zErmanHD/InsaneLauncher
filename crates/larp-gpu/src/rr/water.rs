@@ -75,6 +75,7 @@ struct Kept {
 
 struct Water {
     turns: Turns,
+    upscale: u64,
     kept: Option<Kept>,
 }
 impl Water {
@@ -86,7 +87,7 @@ impl Water {
 }
 // SAFETY: D3D12 resources are free-threaded; reached under `WATER`'s lock.
 unsafe impl Send for Water {}
-static WATER: Mutex<Water> = Mutex::new(Water { turns: Turns::new(), kept: None });
+static WATER: Mutex<Water> = Mutex::new(Water { turns: Turns::new(), upscale: 0, kept: None });
 
 fn water() -> std::sync::MutexGuard<'static, Water> {
     WATER.lock().unwrap_or_else(|e| e.into_inner())
@@ -139,8 +140,8 @@ fn readable(surface: &D3D12_RESOURCE_DESC, depth: &D3D12_RESOURCE_DESC) -> Optio
 
 /// Right after the title's water ray prepass was recorded into `list` with `bound`: records the
 /// copy of what it read. Whether it did, and so left the list in a state of its own.
-pub(crate) fn keep(list: &HostList, bound: Bound) -> bool {
-    match record(list, bound) {
+pub(crate) fn keep(list: &HostList, bound: Bound, upscale: u64) -> bool {
+    match record(list, bound, upscale) {
         Ok(recorded) => recorded,
         Err(why) => {
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -152,7 +153,7 @@ pub(crate) fn keep(list: &HostList, bound: Bound) -> bool {
     }
 }
 
-fn record(list: &HostList, bound: Bound) -> Result<bool, String> {
+fn record(list: &HostList, bound: Bound, upscale: u64) -> Result<bool, String> {
     // The conversion runs on the graphics queue. A write from another could meet its read.
     if list.compute {
         return Err("its rays are prepared on the compute queue".to_owned());
@@ -197,6 +198,7 @@ fn record(list: &HostList, bound: Bound) -> Result<bool, String> {
     };
     let from = [(&surface.texture, views[0]), (&depth.texture, views[1])];
     convert::record_keep(list, &host.device, made, size, turn, from, [&kept.surface, &kept.depth])?;
+    water.upscale = upscale;
     water.turns.left = Some((turn, now));
     Ok(true)
 }
@@ -207,6 +209,7 @@ pub(super) struct Taken {
     pub depth: ID3D12Resource,
     pub turn: u32,
     pub frame: u64,
+    pub upscale: u64,
 }
 
 /// To be asked by every upscaling Ray Reconstruction is wanted for, before it can fail: water one
@@ -215,7 +218,7 @@ pub(super) fn take(size: [u32; 2]) -> Option<Taken> {
     let mut water = water();
     let (turn, frame) = water.turns.take(size, crate::queue::presented() + 1)?;
     let kept = water.kept.as_ref().filter(|kept| kept.size == size)?;
-    Some(Taken { surface: kept.surface.clone(), depth: kept.depth.clone(), turn, frame })
+    Some(Taken { surface: kept.surface.clone(), depth: kept.depth.clone(), turn, frame, upscale: water.upscale })
 }
 
 #[cfg(test)]
@@ -288,7 +291,7 @@ mod tests {
 
     #[test]
     fn no_water_is_kept_after_a_release_until_the_next_view() {
-        let mut water = Water { turns: Turns::new(), kept: None };
+        let mut water = Water { turns: Turns::new(), upscale: 0, kept: None };
         water.turns.take(VIEW, 1);
         prepass(&mut water.turns, 2).unwrap();
         water.release();

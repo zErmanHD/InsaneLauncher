@@ -197,6 +197,9 @@ options! {
             "Uses DLSS to clean up noise in ray-traced reflections and shadows. Uses more VRAM."),
         "ray_regeneration" => row("Ray Regeneration",
             "AMD FSR ML denoiser for ray-traced reflections on Radeon RX 9000 (RDNA 4) with FSR upscaling."),
+        "raw_reflections" => row("Raw reflections",
+            "Sharper, fuller reflections, especially on water. Costs some FPS. If they fail, most of that stays until a restart. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run.")
+            .when(|v| v("upscaler") == 1.0 && v("ray_reconstruction") > 0.0),
     }
     SMOOTHNESS("Smoothness and response") {
         "frame_generation" => row("Frame generation",
@@ -316,13 +319,17 @@ options! {
     }
     CAMERA("Camera") {
         "first_person" => row("First-person view",
-            "Shows your character's view on foot and in vehicles. F7 switches views while you play. \
+            "Shows your character's view on foot and in vehicles. \
              Requires game version 1.0.2.1."),
         "first_person_fov" => row("First-person field of view",
             "How wide the view is, measured horizontally at 16:9. Zoom still works.")
             .slider().when(|v| v("first_person") > 0.0),
     }
     OVERLAYS("Overlays") {
+        "menu_key" => row("Settings menu key", "Open or close settings. Reset to restore F10."),
+        "first_person_key" => row("First-person key", "Choose Off to free F7 for another action."),
+        "perf_overlay" => row("Performance overlay",
+            "Show a compact frame rate display or detailed performance statistics."),
         "panel_scale" => row("Performance overlay size",
             "Size of the performance overlay. Large sizes shrink to fit your screen.").slider(),
         "panel_key" => row("Performance overlay key",
@@ -330,7 +337,7 @@ options! {
         "panel_position" => row("Performance overlay position",
             "Choose which corner of the screen shows the performance overlay."),
         "menu_scale" => row("Settings menu size",
-            "Resize the F10 menu and its text. The menu stays centered.").slider(),
+            "Resize the settings menu and its text. The menu stays centered.").slider(),
         "overlay_opacity" => row("Overlay opacity",
             "Lower values show more of the game behind the performance overlay, settings and notices. Text stays solid.").slider(),
         "perf_alerts" => row("Performance alerts",
@@ -510,7 +517,7 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         ("panel_key", "pagedown") => "Page Down",
         ("panel_key", "scrolllock") => "Scroll Lock",
         ("panel_key", "printscreen") => "Print Screen",
-        ("panel_key", name) => {
+        ("panel_key" | "menu_key" | "first_person_key", name) => {
             let mut label = name.to_owned();
             label[..1].make_ascii_uppercase();
             return label.into();
@@ -543,6 +550,7 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         (_, "off") => "Off",
         (_, "on") => "On",
         (_, "boost") => "Boost",
+        (_, "simple") => "Simple",
         (_, "full") => "Full",
         ("texture_sharpness", "sharp") => "Sharp",
         ("texture_sharpness", "soft") => "Soft",
@@ -581,7 +589,7 @@ pub(super) fn kind(def: &Setting) -> Kind {
 pub(super) fn order(def: &Setting) -> Vec<usize> {
     let mut indices: Vec<_> = (0..def.choices.len()).collect();
     // Identifiers follow launcher order, not numeric magnitude.
-    if matches!(def.key, "neural_rendering_style" | "panel_key") {
+    if matches!(def.key, "neural_rendering_style" | "panel_key" | "menu_key" | "first_person_key") {
         return indices;
     }
     indices.sort_unstable_by(|&a, &b| def.choices[a].value.total_cmp(&def.choices[b].value));
@@ -724,6 +732,17 @@ mod tests {
                     value
                 });
                 assert_eq!(shown, (value > 0.0) == shown_when_on, "{key} with {parent} = {value}");
+            }
+        }
+        // Only DLSS has Ray Reconstruction, so other cards never see it.
+        for upscaler in [0.0, 1.0, 2.0, 3.0] {
+            for reconstruction in [0.0, 1.0] {
+                let shown = relevant("raw_reflections", &|key| match key {
+                    "upscaler" => upscaler,
+                    "ray_reconstruction" => reconstruction,
+                    _ => panic!("unexpected dependency {key}"),
+                });
+                assert_eq!(shown, upscaler == 1.0 && reconstruction == 1.0);
             }
         }
         for upscaler in [0.0, 1.0, 2.0, 3.0] {

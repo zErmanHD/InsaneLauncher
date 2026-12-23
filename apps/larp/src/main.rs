@@ -175,6 +175,9 @@ enum Command {
         digests: Option<PathBuf>,
         #[arg(long, requires = "digests", conflicts_with_all = ["pipelines", "list"])]
         profile: Option<String>,
+        /// Compare every retained value placement symbolically and report undecided forms.
+        #[arg(long, requires = "digests")]
+        check_placement: bool,
         #[arg(long, hide = true, requires = "digests")]
         promoted_only: bool,
         #[arg(long, hide = true, requires = "digests")]
@@ -362,6 +365,7 @@ fn main() -> Result<()> {
             paths,
             digests,
             profile,
+            check_placement,
             promoted_only,
             reverse,
             validate,
@@ -376,6 +380,7 @@ fn main() -> Result<()> {
                     jobs: jobs.unwrap_or_else(|| {
                         std::thread::available_parallelism().map_or(4, usize::from)
                     }),
+                    check_placement,
                     promoted_only,
                     reverse,
                 };
@@ -503,6 +508,9 @@ mod tests {
         assert!(matches!(Cli::try_parse_from(args).unwrap().command, Command::Translate {
             promoted_only: false, reverse: false, ..
         }));
+        assert!(Cli::try_parse_from(["vodka", "translate", "--check-placement"]).is_err());
+        let audit = Cli::try_parse_from(args.into_iter().chain(["--check-placement"])).unwrap();
+        assert!(matches!(audit.command, Command::Translate { check_placement: true, .. }));
         let child = Cli::try_parse_from(args.into_iter().chain(["--promoted-only", "--reverse"])).unwrap();
         assert!(matches!(child.command, Command::Translate {
             promoted_only: true, reverse: true, validate: false, ..

@@ -60,7 +60,7 @@ export const pathFields: PathFieldMeta[] = [
     shortLabel: 'Shaders',
     optional: true,
     advanced: true,
-    help: 'Leave blank to use bundled shader-replace/',
+    help: 'For shader mods only. Leave blank for normal play.',
   },
 ]
 
@@ -107,12 +107,6 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'useMfgUnlocker',
     label: 'Frame generation unlocker',
     description: 'Enables DLSS Frame Generation on RTX 20/30 when DLSS INT8 is off and unlocks 3×/4× Multi Frame Generation on RTX 40. RTX 40 at 2× and all RTX 50 modes work without it.',
-    control: 'toggle',
-  },
-  {
-    key: 'perfOverlay',
-    label: 'Performance overlay',
-    description: 'Show the performance overlay when the game starts.',
     control: 'toggle',
   },
   {
@@ -236,9 +230,15 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'steadierSound',
+    label: 'Steadier sound',
+    description: 'Decodes sound up to 150 ms ahead and uses Windows audio scheduling to reduce crackling. Custom settings take priority.',
+    control: 'toggle',
+  },
+  {
     key: 'weatherFix',
     label: 'Dynamic Weather Fix (Experimental)',
-    description: 'Try this if the weather stops changing.',
+    description: 'Try this if the weather stops changing. Turn it off for the hurricane mission or the mission may stop progressing.',
     control: 'toggle',
   },
   {
@@ -276,6 +276,12 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'gpuCrashDiagnostics',
     label: 'GPU crash details',
     description: 'Logs extra crash info for bug reports. Slightly lowers FPS.',
+    control: 'toggle',
+  },
+  {
+    key: 'gpuCrashAuto',
+    label: 'Crash details after a graphics failure',
+    description: 'After a graphics failure, the next runs record light crash details. This stops after three clean runs.',
     control: 'toggle',
   },
   {
@@ -519,9 +525,11 @@ export const graphicsTabFields: string[] = [
   'frame_rate',
   'frame_pacing',
   'gamma',
-  'perfOverlay',
+  'perf_overlay',
   'panel_scale',
   'panel_key',
+  'menu_key',
+  'first_person_key',
   'perf_alerts',
   'hidePipelineBanner',
 ]
@@ -569,11 +577,21 @@ export const neuralRenderingFields = [
   'neural_rendering_preset',
 ]
 
+/** Read by the Radeon runtime (vodka_nr) only. */
+export const radeonNeuralFields = [
+  'neural_preset', 'neural_reuse', 'neural_detail', 'neural_stabilize', 'neural_halo', 'neural_noise',
+]
+/** Read by the RTX runtime only. The switch and its resolution serve both. */
+export const rtxNeuralFields = neuralRenderingFields.slice(2)
+
 export const upscalingTabFields: string[] = [
   'upscaler',
   'upscaler_mode',
   'ray_reconstruction',
+  'ray_regeneration',
+  'raw_reflections',
   ...neuralRenderingFields,
+  ...radeonNeuralFields,
   'upscaler_sharpening',
   'frame_generation',
   'frame_generator',
@@ -584,7 +602,7 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'd16Bias']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'steadierSound', 'weatherFix', 'rainFix', 'd16Bias']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
@@ -597,6 +615,7 @@ export const advancedEngineFields: string[] = [
   'prepareMode',
   'lazyPipelines',
   'gpuCrashDiagnostics',
+  'gpuCrashAuto',
   'subrenderWorkers',
   'mipBias',
   'streamBudget',
@@ -615,6 +634,7 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
+  perf_overlay: 'Show the performance overlay when the game starts.',
   perf_alerts: 'Auto warns when memory or shader compilation slows the game. Always shows what limits FPS. F11 dismisses a warning.',
   first_person: 'First-person camera on foot and in vehicles. Press F7 to toggle.',
   first_person_fov: 'Wider or narrower camera view in first person.',
@@ -631,7 +651,9 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler: '',
   upscaler_mode: 'Higher quality looks sharper. Performance gives more FPS.',
   ray_reconstruction: 'Uses AI to make ray-traced reflections and shadows cleaner.',
-  neural_rendering: 'Experimental AI lighting boost for RTX GPUs. Heavy on FPS and VRAM.',
+  raw_reflections: 'Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. If a fault ends them early, most of the FPS cost stays until you restart the game. Restart required.',
+  ray_regeneration: 'Uses AMD FSR to clean up ray-traced reflections. Needs a Radeon RX 9000 and FSR upscaling.',
+  neural_rendering: 'Experimental AI lighting for RTX GPUs and Radeon RX 7000/9000. Heavy on FPS and VRAM.',
   neural_rendering_scale: 'Lower values boost FPS with softer AI lighting.',
   neural_rendering_passes: 'Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM (capped at 1× on 8 GB GPUs).',
   neural_rendering_style: 'Natural preserves original exposure and colours. Standard and Cinematic add stronger contrast.',
@@ -641,6 +663,12 @@ export const friendlyDescriptions: Record<string, string> = {
   neural_rendering_skin_detail: 'Controls character skin detail independently of world micro-contrast.',
   neural_rendering_auto_mask: 'Automatically masks characters and foreground elements.',
   neural_rendering_preset: 'Preset B is lighter and faster than Preset A.',
+  neural_preset: 'Performance is the default. Quality looks best, Ultra INT4 is fastest on RX 9000.',
+  neural_reuse: 'Rebuilds up to 3 frames between neural passes. Higher values raise FPS.',
+  neural_detail: 'Lower values reduce grain and sparkle. Higher values sharpen textures.',
+  neural_stabilize: 'Smooths the picture over time to reduce shimmer and noise.',
+  neural_halo: 'Higher values soften bright halos around edges.',
+  neural_noise: 'Leave off to avoid boiling film grain.',
   upscaler_sharpening: '',
   upscaler_sharpener: 'RCAS looks natural, CAS (DLSS) boosts detail, NIS sharpens edges.',
   frame_generation: 'Adds extra frames for smoother motion.',
@@ -663,6 +691,8 @@ export const friendlyDescriptions: Record<string, string> = {
   draw_scale: 'Lower this to show fewer distant objects and improve FPS.',
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
+  menu_key: 'Open or close settings. Reset to restore F10.',
+  first_person_key: 'Choose Off to free F7 for another action.',
   panel_key: 'Cycle the performance overlay between Off, Simple and Full. Choose Off to disable the shortcut.',
   panel_scale: 'Resize the performance overlay and its text.',
   left_stick_sensitivity: 'Adjusts left stick speed. Below 100% caps movement speed.',
@@ -701,8 +731,11 @@ export const titleSwitchOff: Partial<Record<string, string>> = {
   hdr: 'default',
   first_person: 'off',
   ray_reconstruction: 'off',
+  raw_reflections: 'off',
   full_reflections: 'off',
+  ray_regeneration: 'off',
   neural_rendering: 'off',
+  neural_noise: 'off',
   frame_warp: 'off',
 }
 
@@ -731,6 +764,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '40', label: '40' },
     { value: '60', label: '60' },
     { value: '120', label: '120' },
+  ],
+  perf_overlay: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'simple', label: 'Simple' },
+    { value: 'full', label: 'Full' },
   ],
   perf_alerts: [
     { value: 'auto', label: 'Auto', matches: ['default', 'auto'] },

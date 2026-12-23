@@ -10,7 +10,8 @@
 //! HUD-less picture: the interface is kept out of the generated frames. Works with any upscaler of the layer's (FSR,
 //! XeSS, DLSS), not with the title's own (no dispatch of ours gives the inputs).
 //!
-//! Ported from MrEikka/jaxe (GPL-3.0, as larp), `crates/jaxe-gpu/src/xefg.rs`. While its swap chain presents,
+//! VODKA ported XeSS frame generation on 2026-12-10 from MrEikka/jaxe
+//! (GPL-3.0, as larp), `crates/jaxe-gpu/src/xefg.rs`. While its swap chain presents,
 //! FSR/DLSS frame generation ([`crate::dlssfg`]) and AMD's swap chain ([`crate::fsrfg`]) stay off: one generator.
 //!
 //! Off Intel cards Intel's library generates one frame (2x) at most. For the known `libxess_fg.dll` 1.3.1.78 (XeSS

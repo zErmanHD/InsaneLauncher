@@ -35,7 +35,6 @@ pub(super) struct FrameGenChoice<'a> {
     /// The rate Intel's swap chain starts with. It replaces every other
     /// generator, whatever `generator` says.
     pub xess: Option<u32>,
-    pub neural_rendering: bool,
 }
 
 impl<'a> FrameGenChoice<'a> {
@@ -82,7 +81,6 @@ impl<'a> FrameGenChoice<'a> {
             generator,
             multiplier,
             xess,
-            neural_rendering: saved("neural_rendering") == Some("on"),
         }
     }
 
@@ -94,11 +92,8 @@ impl<'a> FrameGenChoice<'a> {
     }
 }
 
-/// What DLSS frame generation needs loaded before the game creates its
-/// device. Streamline settles its support there, so RTX 20/30 get their hook
-/// on every launch that may switch DLSS on in F10, also while frame
-/// generation is off or FSR generates. Keep in step with launchHook in
-/// runtimePlan.ts.
+/// Load the unlocker only for an active DLSS choice. Selecting it later
+/// needs a device restart. Keep in step with launchHook in runtimePlan.ts.
 pub(super) fn dlss_fg_runtime(
     launch: &config::LaunchOptions,
     streamline_present: bool,
@@ -112,14 +107,7 @@ pub(super) fn dlss_fg_runtime(
     }
     match nvidia_arch().as_deref() {
         Some("turing" | "ampere") if int8 => DlssFg::Int8,
-        // openNR pauses while the unlocker generates frames (#3790). Load it
-        // for an openNR player only when they saved DLSS frame generation, so
-        // Auto keeps picking FSR in F10 and neural rendering keeps running.
-        Some("turing" | "ampere")
-            if launch.use_mfg_unlocker && (choice.starts_dlss() || !choice.neural_rendering) =>
-        {
-            DlssFg::Unlocker
-        }
+        Some("turing" | "ampere") if launch.use_mfg_unlocker && choice.starts_dlss() => DlssFg::Unlocker,
         // Native 2x is ready without a plugin (#3798).
         Some("ada")
             if launch.use_mfg_unlocker && choice.starts_dlss() && choice.multiplier != "2x" =>

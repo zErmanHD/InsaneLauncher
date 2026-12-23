@@ -2350,19 +2350,20 @@ fn let_go_idle_with<T>(
     // RAM floor gate. Never hold a window lock across the system query.
     let have_windows = !loose.read().unwrap_or_else(|e| e.into_inner()).is_empty();
     let available = sample(have_windows);
-    if !have_windows {
-        return;
-    }
     let idle_ms = crate::host::ram_idle_ms(available);
     // Pre-filter under the shared read lock so active sweeps never stall
     // recording threads on `LOOSE.write()` when zero windows are eligible,
     // and only candidate keys are re-verified under the exclusive write lock.
-    let candidates: Vec<_> = {
+    // Registered buffers also add weak entries to CARDED, so keep
+    // pruning it even when there are no loose windows to check.
+    let candidates: Vec<_> = if have_windows {
         let map = loose.read().unwrap_or_else(|e| e.into_inner());
         map.iter()
             .filter(|(_, s)| Arc::strong_count(s) == 1 && pre_idle(s, idle_ms))
             .map(|(key, _)| *key)
             .collect()
+    } else {
+        Vec::new()
     };
     let gone: Vec<_> = if candidates.is_empty() {
         Vec::new()
@@ -2848,7 +2849,7 @@ impl Shadow {
             let buffer = match &place {
                 crate::poolheap::Where::Placed(heap, offset) => host()?
                     .owned_title_buffer(size, Some((heap, *offset)))
-                    .filter(|buffer| crate::poolheap::hold(buffer, heap)),
+                    .filter(|buffer| crate::poolheap::hold_alias(buffer, heap)),
                 crate::poolheap::Where::Tiled(heap, tiles) => host()?
                     .owned_title_buffer_reserved(size)
                     .filter(|buffer| crate::poolheap::map(buffer, heap, tiles)),
@@ -8238,15 +8239,20 @@ mod idle_sweep_tests {
     }
 
     #[test]
-    fn empty_sweep_still_refreshes_the_ram_gate_without_a_lock() {
+    fn empty_window_sweep_refreshes_the_ram_gate_and_prunes_dead_cards() {
         let loose = RwLock::new(BTreeMap::<_, Arc<()>>::new());
+        let live = Arc::new(());
+        let dead = Arc::new(());
+        let carded = Mutex::new(vec![Arc::downgrade(&dead), Arc::downgrade(&live)]);
+        drop(dead);
         let mut sampled = false;
         let_go_idle_from(
             &loose,
-            &Mutex::new(Vec::new()),
+            &carded,
             |have_windows| {
                 assert!(!have_windows);
                 assert!(loose.try_write().is_ok());
+                assert!(carded.try_lock().is_ok());
                 sampled = true;
                 None
             },
@@ -8254,6 +8260,9 @@ mod idle_sweep_tests {
             |_| panic!("retired an empty batch"),
         );
         assert!(sampled);
+        let cards = carded.lock().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].ptr_eq(&Arc::downgrade(&live)));
     }
 
     #[test]

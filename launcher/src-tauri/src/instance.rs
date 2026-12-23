@@ -47,6 +47,7 @@ struct Owner {
 
 mod forward;
 mod lease;
+mod startup;
 pub use lease::{InstallBusy, Installation, lock_install, lock_install_pair};
 
 pub fn lock_runner(app: &AppHandle, root: &Path, launcher: &Path) -> Result<Installation> {
@@ -169,7 +170,12 @@ fn register(
     // An orphaned child can still own this user's session after the launcher
     // has crashed. Check only on election so a live owner can still receive IPC.
     if owner {
-        drop(lease::user_session(dir)?);
+        let start = Instant::now();
+        startup::wait_for_session(
+            || lease::user_session(dir).map(drop),
+            || start.elapsed(),
+            std::thread::sleep,
+        )?;
     }
     // A secondary exits inside the plugin after forwarding. If transport is
     // unavailable it can return instead, but may never become a second owner.
@@ -215,6 +221,16 @@ pub fn enter(app: &AppHandle) -> Result<()> {
             },
         ))?;
         Ok(())
+    }).map_err(|error| {
+        if error.is::<InstallBusy>() {
+            // Registration precedes the web interface. Read only, without migrations.
+            let base = &app.state::<crate::Launcher>().base;
+            let language = crate::Config::read_saved(base).ok().flatten().map(|c| c.language);
+            let language = language.filter(|s| s != "auto").or_else(crate::config::system_language);
+            anyhow::anyhow!("{}", startup::busy_message(language.as_deref().unwrap_or("en")))
+        } else {
+            error
+        }
     })?;
     app.manage(owner);
     Ok(())

@@ -89,6 +89,22 @@ pub(crate) fn existing_subdir(dir: &Path, name: &str) -> Option<PathBuf> {
     (sub.is_absolute() && sub.is_dir()).then_some(sub)
 }
 
+/// On a drive letter that is neither a network share nor a removable drive.
+pub(crate) fn fixed_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::HSTRING};
+    const DRIVE_FIXED: u32 = 3;
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    let root = HSTRING::from(format!("{}:\\", char::from(letter)));
+    // SAFETY: a terminated root path.
+    unsafe { GetDriveTypeW(&root) == DRIVE_FIXED }
+}
+
 pub(crate) fn save_candidates() -> Vec<(PathBuf, String)> {
     use std::fs;
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();

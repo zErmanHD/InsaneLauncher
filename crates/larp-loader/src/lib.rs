@@ -26,6 +26,8 @@ mod console_insn;
 mod crash;
 mod frame_batch_take;
 mod parachute_guard;
+mod script_guard;
+mod script_report;
 mod detour;
 pub mod ps5_rumble;
 pub mod vehicle_notch;
@@ -44,11 +46,13 @@ mod tls_watch;
 mod windows;
 
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
-    report_unhandled_crashes, PsoContext, PsoPhase, PsoKind, PsoStage, with_pso_context,
+    card_wait_from, locate, log_crash, log_crashes_to, note_title_output, print_crash, report_crashes, report_unhandled,
+    report_unhandled_crashes, save_crash, PsoContext, PsoPhase, PsoKind, PsoStage, with_pso_context,
 };
 pub use frame_batch_take::enable_frame_batch_take;
 pub use parachute_guard::enable_parachute_guard;
+pub use script_guard::{enable_script_guard, script_guard_notice};
+pub use script_report::report_script_faults;
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};

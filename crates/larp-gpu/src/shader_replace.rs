@@ -353,6 +353,35 @@ fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u3
     amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
 }
 
+/// The bundled pixel programs that read a road's normal maps without the
+/// title's upscaler bias (#4431, #5267), by the digest in their container.
+/// They hold the portable view heap's slots as constants (like most of the
+/// folder, see `view_heap_layout.hlsli`) and are right only where the material
+/// samplers carry that bias whole. A file of the player's own has another
+/// digest and is always used. `shipped_replacements` in
+/// `tests/v072_cache_compat.rs` fails when a built file has another digest than
+/// the one here.
+const ROADS: &[(ReplacementKey, [u8; 16])] = &[
+    // The same program from the Linux build's DXC 1.9 (see STRUCTURED_SHADOW_LINUX).
+    ((ReplacementHash(0xd4f7_cbbb_f181_e452), "pixel"), [
+        0xb9, 0x08, 0xb3, 0x1d, 0x77, 0xa0, 0x71, 0xa1, 0x95, 0x18, 0x80, 0xd9, 0x95, 0x4e, 0x3b, 0x02,
+    ]),
+    ((ReplacementHash(0xd4f7_cbbb_f181_e452), "pixel"), [
+        0x36, 0xd5, 0xfa, 0x16, 0x4c, 0x68, 0xb0, 0x8f, 0x98, 0x6c, 0x51, 0xf0, 0x30, 0xb8, 0x62, 0x65,
+    ]),
+];
+
+fn packaged_road(key: ReplacementKey, bytes: &[u8]) -> bool {
+    ROADS.iter().any(|(road, digest)| *road == key && bytes.get(4..20) == Some(digest))
+}
+
+/// The slots are 0 and 1 in an offline translation told no layout: it keeps the
+/// translation. A lookup never asks the card (`larp translate` has none open).
+/// The game settles the slots before its first (`Shader::translated_slow`).
+fn road_supported(null: u32, heap_view: u32, whole_bias: bool) -> bool {
+    null == 999_999 && heap_view == 606_783 && whole_bias
+}
+
 // #939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
 // for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect,
 // updated for #3916 wide lighting tiles). load() validates the container and
@@ -362,8 +391,19 @@ const STRUCTURED_SHADOW: [u8; 16] = [
     0xaf, 0xb9, 0xf2, 0x64, 0x64, 0xb9, 0x07, 0xde, 0x1f, 0x59, 0x15, 0x91, 0xde, 0xbd, 0xa6, 0x0b,
 ];
 
+// The same source and options through linux/build.sh (DXC 1.9, b106a961). Its
+// DXIL has the instructions of the 1.8.2502 output. Only the compiler name and
+// the validator version differ.
+const STRUCTURED_SHADOW_LINUX: [u8; 16] = [
+    0x3c, 0x3d, 0xc8, 0x04, 0x9e, 0x9e, 0x7b, 0x4e, 0x4e, 0xe4, 0x71, 0x1c, 0x7d, 0x3a, 0x36, 0x3f,
+];
+
 fn structured_shadow(bytes: &[u8]) -> bool {
-    bytes.len() == 40_636 && bytes[4..20] == STRUCTURED_SHADOW
+    match bytes.len() {
+        40_636 => bytes[4..20] == STRUCTURED_SHADOW,
+        40_644 => bytes[4..20] == STRUCTURED_SHADOW_LINUX,
+        _ => false,
+    }
 }
 
 // #4902: pre-v0.9.0 replacements share an 8-bit tile column with the old
@@ -399,6 +439,9 @@ fn legacy_tile_dxil(bytes: &[u8]) -> bool {
 }
 
 const SHADOW_OD_PATH: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
+
+/// `CS_GenerateMaterialMasks`, one of the five programs with a raw form (`crate::rrraw`).
+const RAW_MATERIAL: ReplacementKey = (ReplacementHash(0xf0c9_1b4d_2578_f5bf), "compute");
 
 struct Replacements {
     files: HashMap<ReplacementKey, File>,
@@ -488,6 +531,13 @@ impl Replacements {
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
+        // rr-raw:begin
+        // The raw reflections run their own form of this program, made from the title's. Asked
+        // here: the folder is read before the settings are.
+        if key == RAW_MATERIAL && crate::rrraw::requested() {
+            return None;
+        }
+        // rr-raw:end
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
             return None;
         }
@@ -497,6 +547,13 @@ impl Replacements {
             larp_shader::emit::host_max_wave(),
             larp_shader::emit::view_heap_limit(),
             larp_shader::emit::heap_view_slot(),
+        ) {
+            return None;
+        }
+        if packaged_road(key, &base.bytes) && !road_supported(
+            larp_shader::emit::view_heap_limit(),
+            larp_shader::emit::heap_view_slot(),
+            crate::sampler::upscaler_bias_is_whole(),
         ) {
             return None;
         }
@@ -1780,6 +1837,167 @@ mod tests {
         }
     }
 
+    #[test]
+    fn packaged_road_needs_the_portable_heap_layout_and_the_whole_bias() {
+        assert!(super::road_supported(999_999, 606_783, true));
+        for (null, heap_view, whole) in [
+            (999_999, 606_783, false),
+            (2_097_151, 1_703_935, true),
+            (999_999, 606_782, true),
+            // Half published, and not told at all.
+            (999_999, 1, true),
+            (0, 1, true),
+        ] {
+            assert!(!super::road_supported(null, heap_view, whole));
+        }
+        for (key, digest) in super::ROADS {
+            let mut bytes = vec![0; 32];
+            assert!(!super::packaged_road(*key, &bytes[..8]));
+            assert!(!super::packaged_road(*key, &bytes));
+            bytes[4..20].copy_from_slice(digest);
+            assert!(super::packaged_road(*key, &bytes));
+            assert!(!super::packaged_road((key.0, "compute"), &bytes));
+        }
+    }
+
+    /// The selection and the warm manifest agree in each configuration, and a
+    /// file of the player's own is always used. The layout and the sampler
+    /// options are the process's: each case in a child of its own.
+    #[test]
+    fn packaged_road_selection_and_identity_follow_the_host() {
+        const CHILD: &str = "LARP_TEST_PACKAGED_ROAD";
+        // The null slot, texture_sharpness, manual_mip_bias, LARP_MIP_BIAS, used.
+        let cases = [
+            (999_999, 0, None, None, true),
+            (2_097_151, 0, None, None, false),
+            (999_999, 1, None, None, false),
+            (999_999, 2, None, None, false),
+            (999_999, 0, Some(0.0), Some("auto"), true),
+            (999_999, 0, Some(-0.5), None, false),
+            (999_999, 0, None, Some("-0.5"), false),
+        ];
+        let Ok(case) = std::env::var(CHILD) else {
+            for (n, case) in cases.iter().enumerate() {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"]);
+                child.env(CHILD, n.to_string()).env_remove(crate::mip_bias::SWITCH);
+                if let Some(value) = case.3 {
+                    child.env(crate::mip_bias::SWITCH, value);
+                }
+                let output = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{case:?}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let (null, sharpness, manual, _, used) = cases[case.parse::<usize>().unwrap()];
+        crate::descriptor::translate_as_host(null);
+        crate::sampler::ask_texture_sharpness(sharpness);
+        crate::sampler::ask_manual_mip_bias(manual);
+        for (key, digest) in super::ROADS {
+            let folder = |packaged: Option<bool>| {
+                let mut files = std::collections::HashMap::from([((ReplacementHash(42), "pixel"), test_file(4))]);
+                if let Some(packaged) = packaged {
+                    let mut file = test_file(0);
+                    file.bytes = vec![7; 32];
+                    if packaged {
+                        file.bytes[4..20].copy_from_slice(digest);
+                    }
+                    files.insert(*key, file);
+                }
+                Replacements { files, shadow_od: OnceLock::new() }
+            };
+            let without = folder(None).identity(false);
+            assert_eq!(folder(Some(true)).active(*key, false).is_some(), used);
+            assert_eq!(folder(Some(true)).identity(false) != without, used);
+            assert!(folder(Some(false)).active(*key, false).is_some());
+            assert_ne!(folder(Some(false)).identity(false), without);
+        }
+    }
+
+    /// `larp translate` without a device or a layout: looking a replacement up
+    /// opens no device and tells the translator nothing, whatever the folder
+    /// holds. The folder, the layout and the device are the process's: each
+    /// case in a child of its own.
+    #[test]
+    fn replacement_lookup_asks_no_device_and_changes_no_limit() {
+        const CHILD: &str = "LARP_TEST_REPLACEMENT_LOOKUP";
+        // The file for the road program (none, ours, the player's own), the layout told, used.
+        let cases = [
+            (None, None, false),
+            (Some(true), None, false),
+            (Some(false), None, true),
+            (Some(true), Some(999_999), true),
+            (Some(true), Some(2_097_151), false),
+        ];
+        let Ok(case) = std::env::var(CHILD) else {
+            for (n, case) in cases.iter().enumerate() {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, n.to_string())
+                    .env_remove(crate::mip_bias::SWITCH)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{case:?}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let (packaged, layout, used) = cases[case.parse::<usize>().unwrap()];
+        crate::sampler::ask_texture_sharpness(0);
+        if let Some(null) = layout {
+            crate::descriptor::translate_as_host(null);
+        }
+        let (key, digest) = super::ROADS[0];
+        let mut files = std::collections::HashMap::new();
+        if let Some(packaged) = packaged {
+            let mut file = test_file(0);
+            file.bytes = vec![7; 32];
+            if packaged {
+                file.bytes[4..20].copy_from_slice(&digest);
+            }
+            files.insert(key, file);
+        }
+        assert!(super::FOLDER.set(Ok(Replacements { files, shadow_od: OnceLock::new() })).is_ok());
+        let told = || {
+            use larp_shader::emit;
+            (emit::view_heap_limit(), emit::view_title_limit(), emit::settings_generation())
+        };
+        let before = told();
+        assert_eq!((before.0, before.1 != 0), (layout.unwrap_or(0), layout.is_some()));
+        let hash = key.0.to_string();
+        assert_eq!(super::has(&hash, key.1), used);
+        let mut host = larp_shader::emit::host::stub_ps();
+        super::apply(&hash, key.1, &mut host);
+        super::untranslated(&hash, key.1);
+        super::identity();
+        assert_eq!(told(), before);
+        assert!(!crate::host::hardware_host_attempted());
+        assert!(!crate::vendor::selected());
+    }
+
+    /// The game's first lookup of any program waits for the probe, before the
+    /// bindings are chosen: with it after, a thread could see one limit of the
+    /// two, choose the translation's bindings and get the replacement's code.
+    #[test]
+    fn the_game_settles_the_view_heap_before_the_first_lookup() {
+        let source = include_str!("pipeline.rs");
+        let body = source.split_once("fn translated_slow(").unwrap().1.split_once("\n    }").unwrap().0;
+        let at = |call: &str| body.find(call).unwrap_or_else(|| panic!("missing {call}"));
+        let probe = at("crate::descriptor::host::probe_view_limit();");
+        for lookup in ["replacement_abi(", "untranslated(", "replace("] {
+            assert!(probe < at(lookup), "{lookup}");
+        }
+    }
+
     fn packaged_dir() -> std::path::PathBuf {
         std::env::var_os("LARP_SHADER_REPLACE").map(std::path::PathBuf::from).unwrap_or_else(|| {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/vodka-win64/shader-replace")
@@ -1863,8 +2081,13 @@ mod tests {
         // Pin both DXC 1.8.2502.11 release fixtures independently of the
         // selection logic. A stale allowlist must fail the structured case.
         match normal.bytes.len() {
-            40_636 => {
-                assert_eq!(normal.bytes[4..20], 0xafb9f26464b907de1f591591debda60bu128.to_be_bytes());
+            size @ (40_636 | 40_644) => {
+                let digest = if size == 40_636 {
+                    0xafb9f26464b907de1f591591debda60bu128
+                } else {
+                    0x3c3dc8049e9e7b4e4ee4711c7d3a363fu128
+                };
+                assert_eq!(normal.bytes[4..20], digest.to_be_bytes());
                 assert_eq!(guarded.expect("structured shader").path, normal.path);
                 assert_eq!(replacements.identity(selected(1692)), replacements.identity(selected(2147)));
                 assert!(replacements.shadow_od.get().is_none());
@@ -2063,6 +2286,56 @@ mod tests {
         assert_ne!(missing.identity(true), missing.identity(false));
         assert_eq!(ready.identity(true), folder(5, Some(2)).identity(true));
         assert_ne!(ready.identity(true), folder(1, Some(5)).identity(true));
+    }
+
+    #[test]
+    fn material_masks_are_left_out_only_where_raw_reflections_are_asked_for() {
+        const CASE: &str = "LARP_TEST_RAW_MATERIAL";
+        let Ok(case) = std::env::var(CASE) else {
+            // The switch, Ray Reconstruction, and whether the run has raw reflections.
+            for case in ["0 1 0", "1 0 0", "1 1 1", "1 1 ends 1"] {
+                let mut word = case.split(' ');
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CASE, case)
+                    .env("LARP_RR_RAW", word.next().unwrap())
+                    .env("LARP_RR", word.next().unwrap())
+                    .env_remove("LARP_UPSCALER")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && stdout.contains("1 passed;"), "{case}: {stdout}");
+            }
+            return;
+        };
+        let raw = case.ends_with('1');
+        let other = (ReplacementHash(42), "compute");
+        let with = Replacements {
+            files: [(super::RAW_MATERIAL, test_file(7)), (other, test_file(4))].into(),
+            shadow_od: OnceLock::new(),
+        };
+        let without = Replacements { files: [(other, test_file(4))].into(), shadow_od: OnceLock::new() };
+        assert_eq!(crate::rrraw::requested(), raw);
+        assert_eq!(with.active(super::RAW_MATERIAL, false).is_none(), raw);
+        assert_eq!(with.active(other, false).unwrap().bytes, [4]);
+        assert_eq!(with.identity(false) == without.identity(false), raw);
+        // One that was armed keeps its programs, and their keys, when raw reflections end in it:
+        // the title's own pipelines then run, made without the replacement from the start.
+        if raw && case.contains("ends") {
+            use crate::rrraw::{ArmReport, TitleMode, arm, armed, frame_reset};
+            assert!(arm(ArmReport { sites: ArmReport::ALL_SITES, hooks: 0, title: TitleMode::Beer, reason: "ok" }));
+            let before = with.identity(false);
+            crate::rrraw::state::stand_down("a test");
+            assert!(armed() && with.active(super::RAW_MATERIAL, false).is_none());
+            assert!(crate::rrraw::state::frame_begins(true) && frame_reset() && !armed());
+            assert!(crate::rrraw::requested() && with.active(super::RAW_MATERIAL, false).is_none());
+            assert_eq!(with.identity(false), before);
+            return;
+        }
+        // A run that could not be armed uses it again, and its key says so.
+        crate::rrraw::decline();
+        assert_eq!(with.active(super::RAW_MATERIAL, false).unwrap().bytes, [7]);
+        assert_ne!(with.identity(false), without.identity(false));
     }
 
     #[test]

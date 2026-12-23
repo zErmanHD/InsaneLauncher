@@ -88,7 +88,6 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
-    "LARP_PERF_OVERLAY",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
     "LARP_ULTRAWIDE",
@@ -219,6 +218,36 @@ struct LaunchAdapter<'a> {
     nvidia_arch: fn() -> Option<String>,
 }
 
+// Windows normally inherits unmanaged variables without copying them
+// onto Command. A wrapped launch uses a captured environment instead.
+// Explicit child settings take precedence on either platform.
+fn audio_defaults(child: &mut Command, inherited: impl Fn(&str) -> bool) {
+    for (key, value) in [("LARP_AUDIO_BUFFER_MS", "150"), ("LARP_AUDIO_MMCSS", "1")] {
+        let configured = child.get_envs().any(|(name, _)| name.eq_ignore_ascii_case(key));
+        if !configured && !inherited(key) {
+            child.env(key, value);
+        }
+    }
+}
+
+#[test]
+fn audio_defaults_fill_only_unset_fields() {
+    use std::ffi::OsStr;
+    let mut child = Command::new("fixture");
+    child.env("LARP_AUDIO_BUFFER_MS", "200");
+    audio_defaults(&mut child, |_| false);
+    let fields: std::collections::BTreeMap<_, _> = child.get_envs().collect();
+    assert_eq!(fields[OsStr::new("LARP_AUDIO_BUFFER_MS")], Some(OsStr::new("200")));
+    assert_eq!(fields[OsStr::new("LARP_AUDIO_MMCSS")], Some(OsStr::new("1")));
+
+    let mut child = Command::new("fixture");
+    audio_defaults(&mut child, |key| key == "LARP_AUDIO_MMCSS");
+    assert_eq!(
+        child.get_envs().collect::<Vec<_>>(),
+        vec![(OsStr::new("LARP_AUDIO_BUFFER_MS"), Some(OsStr::new("150")))]
+    );
+}
+
 fn build_for_adapter(
     ctx: &LaunchContext,
     config: &Config,
@@ -271,7 +300,7 @@ fn build_for_adapter(
         );
         #[cfg(windows)]
         anyhow::bail!(
-            "Missing 'shader-replace' folder next to Insane.exe ({}). Extract the full Insane-Windows-Full.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
+            "Missing 'shader-replace' folder next to Insane.exe ({}). Extract the full insane-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
             root.join("shader-replace").display()
         );
     };
@@ -395,9 +424,8 @@ fn build_for_adapter(
     let runtime = dlss_fg_runtime(launch, streamline_dir.is_some(), choice, nvidia_arch);
     let mfg = match resolve_mfg_unlocker(root, &paths.game_dir, launch, runtime) {
         Ok(path) => path,
-        // A stale optional DLL path must not block offline preparation, or
-        // Play when DLSS frame generation is only kept ready for F10.
-        Err(error) if kind == Kind::Play && choice.starts_dlss() => return Err(error),
+        // A stale optional DLL path must not block offline preparation.
+        Err(error) if kind == Kind::Play => return Err(error),
         Err(_) => None,
     };
     if let Some(ref path) = mfg {
@@ -448,11 +476,13 @@ fn build_for_adapter(
         child.env("LARP_MIP_BIAS", bias.to_string());
     }
     // GPU crash diagnostics: the engine's device-removed data (DRED) switch,
-    // set only when on. Not managed: a `LARP_D3D12_DRED` a user set by hand
-    // is a diagnostic override and still reaches the game with this off.
-    if launch.gpu_crash_diagnostics {
-        child.env("LARP_D3D12_DRED", "1");
-    }
+    // set only when on. Not managed: a `LARP_D3D12_DRED` a user set by hand,
+    // whatever its value, is a diagnostic override and reaches the game as is.
+    let user_details = ctx
+        .inherited(gpu_details::SWITCH)
+        .map(ToOwned::to_owned)
+        .or_else(|| std::env::var_os(gpu_details::SWITCH));
+    gpu_details::apply_full(&mut child, launch, user_details.as_deref());
     // Auto inherits both overrides, including a disabled HID reader. Native
     // wins over SDL in the runtime, so reset that preference when requesting
     // SDL. Auto mode still allows HID fallback if SDL cannot open the pad.
@@ -493,15 +523,7 @@ fn build_for_adapter(
     } else {
         child.env("LARP_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
     }
-    child
-        .env(
-            "LARP_LAZY_PIPELINES",
-            if launch.lazy_pipelines { "1" } else { "0" },
-        )
-        .env(
-            "LARP_PERF_OVERLAY",
-            if launch.perf_overlay { "1" } else { "0" },
-        );
+    child.env("LARP_LAZY_PIPELINES", if launch.lazy_pipelines { "1" } else { "0" });
     if launch.hide_pipeline_banner {
         child.env("LARP_HIDE_PIPELINE_BANNER", "1");
     }
@@ -519,6 +541,11 @@ fn build_for_adapter(
     }
     if !launch.async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
+    }
+    if kind == Kind::Play && launch.steadier_sound {
+        audio_defaults(&mut child, |key| {
+            ctx.inherited(key).is_some() || (cfg!(windows) && std::env::var_os(key).is_some())
+        });
     }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");

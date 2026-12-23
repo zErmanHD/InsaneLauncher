@@ -6,18 +6,20 @@ import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the launcher handlers with deferred IPC and no native dialogs or file access.
-const names = ['clearSaveSourcesNotice', 'redrawSaves', 'saveError', 'saveReason', 'backupRow', 'saveDate', 'slotCount', 'saveChangesBlocked', 'changeSaves',
-  'rememberBackup', 'importSaveSource', 'isBusyProcess', 'refreshSetup', 'refreshPcChecks', 'refreshSaveSources', 'renderSaves', 'setNotice', 'runAction', 'runSaveAction', 'changePath', 'savePath']
+const names = ['formerFolders', 'rememberFolder', 'useSaveSource', 'clearSaveSourcesNotice', 'redrawSaves', 'saveError', 'otherProfiles', 'saveReason', 'backupRow', 'saveDate', 'slotCount', 'saveChangesBlocked', 'changeSaves',
+  'rememberBackup', 'importSaveSource', 'isBusyProcess', 'refreshSetup', 'shaderFolderIssue', 'refreshPcChecks', 'refreshSaveSources', 'renderSaves', 'setNotice', 'runAction', 'runSaveAction', 'changePath', 'savePath']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
-const script = new Script(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), { filename: 'launcher:save-picker' })
+const script = new Script(launcherScript(`const FOLDERS_KEY = 'insane-data-folders'\n` + handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), { filename: 'launcher:save-picker' })
 
-const automatic = { dataDir: 'source', label: 'Automatic', slots: 1, chosen: false }
+const automatic = { dataDir: 'source', label: 'Automatic', slots: 1, otherProfiles: 0, chosen: false, importable: true, checked: true }
 const chosen = { ...automatic, label: 'Chosen folder', chosen: true }
 
 function fixture() {
   const requests = []
+  const kept = {}
   const state = {
+    kept, localStorage: { getItem: key => kept[key] ?? null, setItem: (key, value) => { kept[key] = value } },
     config: { paths: { dataDir: 'A' }, launch: {} }, tab: 'Saves', requests,
     setupLoading: false, setupBusy: null, setupResults: {}, saveSources: [automatic],
     savesExtra: null, saveSourcesRequest: 0, saveSourcesNotice: undefined, notice: undefined,
@@ -26,13 +28,17 @@ function fixture() {
     bindingsRevision: 0, bindingsState: { keys: {} }, bindingsSource: { path: 'A/bindings.ini' },
     bindingsLoading: false, capturingBind: null, bindingsReloads: 0,
     document: {}, getLanguage: () => 'en', settingValue: () => '', t: key => 'translated ' + key, tx: key => key, listSeparator: () => ', ', esc: String, backendText: String,
-    el() {}, renderNotice() {}, updateSetupBadge() {}, updateSystemBadge() {}, flushPendingWrites() {}, saveConfig() {},
+    el() {}, renderNotice() {}, updateSetupBadge() {}, updateSystemBadge() {}, flushPendingWrites() {},
+    // Like the real one: a staged value counts only once it is written.
+    saveConfig: async (_label, edit) => { await state.write?.(); if (edit) state.config.paths[edit.key] = edit.value },
     refreshSettings() {}, refreshReady() {}, updateChrome() { state.refreshedChrome = true }, renderPane() { state.html = state.renderSaves() },
     refreshBindings() { state.bindingsReloads++ },
     open: async () => state.pick,
     currentSaves: async dataDir => ({ path: dataDir, slots: 2, newest: null }),
     listSaveBackups: async () => state.backups ?? [],
-    findSaves: (dataDir, extra) => state.invoke('find_saves', { dataDir, extra }),
+    findSaves: (dataDir, extra, previous) => state.invoke('find_saves', { dataDir, extra, previous }),
+    checkSaveFolder: (dataDir, source) => state.invoke('check_save_folder', { dataDir, source }),
+    confirmUseFolder: async (...args) => { state.confirmed = args; return true },
     previewSaveImport: (dataDir, source) => state.invoke('preview_save_import', { dataDir, source }),
     confirmSaveImport: async preview => { state.confirmed = preview; return true },
     importSaves: (preview, label) => state.invoke('import_save_slots', { preview, label }),
@@ -58,8 +64,18 @@ async function browse(s, path) {
   const scan = s.requests.at(-1)
   assert.equal(scan.command, 'find_saves')
   assert.equal(scan.args.extra, path)
+  assert.equal(scan.args.previous, null)
   assert.doesNotMatch(s.html, /data-action="saves-import"/)
   return { scan, done }
+}
+
+// The search of the other folders starts once the picked one is answered.
+async function searched(s, sources) {
+  await tick()
+  const search = s.requests.at(-1)
+  assert.equal(search.command, 'find_saves')
+  assert.deepEqual([...search.args.previous], [])
+  search.resolve(sources)
 }
 
 test('a pick during startup reports a miss despite automatic saves, then clears only its own warning', async () => {
@@ -67,12 +83,17 @@ test('a pick during startup reports a miss despite automatic saves, then clears 
   const startup = s.refreshSetup()
   const [checks, old] = s.requests
   const bad = await browse(s, 'invalid')
-  bad.scan.resolve([automatic])
+  bad.scan.resolve([])
+  await searched(s, [automatic])
   await bad.done
   assert.match(s.notice.text, /^translated No saves found in that folder/)
   assert.match(s.html, /Automatic/)
   const good = await browse(s, 'source')
   good.scan.resolve([chosen])
+  await tick()
+  // Shown and usable while the search still runs.
+  assert.match(s.html, /Chosen folder[^]*data-action="saves-use"/)
+  await searched(s, [chosen, automatic])
   await good.done
   assert.equal(s.notice, undefined)
   old.resolve([])
@@ -86,6 +107,7 @@ test('a pick during startup reports a miss despite automatic saves, then clears 
   const latest = await browse(s, 'newer')
   s.setNotice('unrelated', true)
   latest.scan.resolve([chosen])
+  await searched(s, [chosen])
   await latest.done
   stale.scan.reject('stale error')
   await stale.done
@@ -93,18 +115,35 @@ test('a pick during startup reports a miss despite automatic saves, then clears 
   assert.match(s.html, /Chosen folder/)
 })
 
-test('validation finishing on Saves replaces the destination immediately and rejects old buttons', async () => {
+test('startup names an old shader folder and never covers another notice', async () => {
+  for (const earlier of [undefined, 'unrelated']) {
+    const s = fixture()
+    if (earlier) s.setNotice(earlier)
+    const startup = s.refreshSetup()
+    const [checks, sources] = s.requests
+    sources.resolve([])
+    checks.resolve([{ id: 'shader-folder', status: 'bad', fix: 'Use bundled shaders', detail: 'The selected shader folder F:/old holds files.' }])
+    await startup
+    assert.equal(s.notice.text, earlier ?? 'The selected shader folder F:/old holds files.')
+    if (!earlier) assert.equal(s.notice.actions[0].action, 'setup-shader-folder')
+  }
+})
+
+test('a finished save replaces the destination, and the old folder and its buttons count until then', async () => {
   const s = fixture()
   s.tab = 'Settings'
+  const write = Promise.withResolvers()
+  s.write = () => write.promise
   const change = s.changePath('dataDir', 'B')
   s.tab = 'Saves'
-  assert.match(s.html, /data-destination="A"/)
   const stale = s.refreshSaveSources()
   const [validation, oldScan] = s.requests
-  const save = Promise.withResolvers()
-  s.saveConfig = () => save.promise
   validation.resolve()
   await tick()
+  assert.match(s.html, /data-action="saves-open" data-destination="A"/)
+  assert.doesNotMatch(s.html, /data-destination="B"/)
+  write.resolve()
+  await change
   assert.match(s.html, /data-action="saves-open" data-destination="B" title="B"/)
   assert.doesNotMatch(s.html, /data-action="saves-import"/)
   const fresh = s.requests.at(-1)
@@ -117,8 +156,115 @@ test('validation finishing on Saves replaces the destination immediately and rej
   assert.match(s.html, /data-destination="B"/)
   await s.runAction('saves-import', { dataset: { source: 'source', destination: 'A' } })
   assert.equal(s.requests.length, 3)
-  save.resolve()
-  await change
+})
+
+const use = { dataset: { source: 'source', destination: 'A' } }
+
+test('using another folder checks it, changes only the setting and lists the old folder', async () => {
+  const s = fixture()
+  s.savesExtra = 'source'
+  const done = s.runAction('saves-use', use)
+  await tick()
+  assert.deepEqual([s.confirmed[0], s.confirmed[1].slots, s.confirmed[2]], ['A', 2, automatic])
+  assert.equal(s.requests.at(-1).command, 'check_save_folder')
+  s.requests.at(-1).resolve()
+  await tick()
+  assert.equal(s.requests.at(-1).command, 'check_path')
+  s.requests.at(-1).resolve()
+  await done
+  assert.equal(s.config.paths.dataDir, 'source')
+  const scan = s.requests.at(-1)
+  assert.deepEqual([scan.command, scan.args.dataDir, scan.args.extra, [...scan.args.previous]], ['find_saves', 'source', null, ['A']])
+  assert.match(s.notice.text, /Your earlier saves remain/)
+  assert.deepEqual(s.requests.map(request => request.command), ['check_save_folder', 'check_path', 'find_saves'])
+})
+
+test('a switch that is cancelled or fails at any step keeps the old folder', async () => {
+  const steps = {
+    cancelled: s => { s.confirmUseFolder = async () => false },
+    'other tab': s => { s.confirmUseFolder = async () => { s.tab = 'System'; return true } },
+    check_save_folder: () => {},
+    check_path: () => {},
+    'disk full': s => { s.write = async () => { throw 'disk full' } },
+  }
+  for (const [step, prepare] of Object.entries(steps)) {
+    const s = fixture()
+    prepare(s)
+    const bindings = s.bindingsState
+    const done = s.runAction('saves-use', use)
+    for (const command of ['check_save_folder', 'check_path']) {
+      await tick()
+      const request = s.requests.find(entry => entry.command === command)
+      if (step === command) request.reject('refused')
+      else request?.resolve()
+    }
+    await done
+    assert.equal(s.config.paths.dataDir, 'A', step)
+    assert.deepEqual(s.kept, {}, step)
+    assert.equal(s.bindingsState, bindings, step)
+    assert.equal(s.setupBusy, null, step)
+    assert.ok(!s.requests.some(request => request.command === 'find_saves'), step)
+    if (!['cancelled', 'other tab'].includes(step)) assert.ok(s.notice.error, step)
+  }
+})
+
+test('a switch stays busy until it is written and looks once more right before that', async () => {
+  const changes = {
+    none() {},
+    tab(s) { s.tab = 'System' },
+    folder(s) { s.config.paths.dataDir = 'B' },
+    game(s) { s.process = { active: true } },
+  }
+  for (const [name, change] of Object.entries(changes)) {
+    const s = fixture()
+    const busy = []
+    s.write = () => { busy.push(s.setupBusy) }
+    s.flushPendingWrites = async () => change(s)
+    const done = s.runAction('saves-use', use)
+    await tick()
+    s.requests.at(-1).resolve()
+    await tick()
+    const check = s.requests.at(-1)
+    assert.equal(check.command, 'check_path')
+    assert.equal(s.setupBusy, 'saves-preview', name)
+    check.resolve()
+    await done
+    assert.deepEqual(busy, name === 'none' ? ['saves-preview'] : [], name)
+    assert.equal(s.config.paths.dataDir, { none: 'source', folder: 'B' }[name] ?? 'A', name)
+    assert.equal(s.setupBusy, null, name)
+  }
+})
+
+test('a folder without a save the game shows keeps its path and points to the settings', () => {
+  const s = fixture()
+  const row = { ...automatic, label: 'Used before', slots: 0, newest: 0, importable: false }
+  for (const [src, text] of [[row, /No story saves yet/], [{ ...row, checked: false }, /Not checked/],
+    [{ ...row, otherProfiles: 2 }, /belong to another player profile/]]) {
+    s.saveSources = [src]
+    const html = s.renderSaves()
+    assert.match(html, text)
+    assert.match(html, /save-path">source<[^]*data-jump-settings="launcher" data-focus-path="dataDir"/)
+    assert.doesNotMatch(html, /data-action="saves-(use|import)"|Newest save|Import is only possible/)
+  }
+})
+
+test('import is offered only for a folder without saves, and a lost folder points at its backup', () => {
+  const s = fixture()
+  assert.match(s.html, /data-action="saves-import"[^]*data-action="saves-use"/)
+  assert.doesNotMatch(s.html, /Import is only possible/)
+  s.saveSources = [{ ...automatic, importable: false }]
+  assert.doesNotMatch(s.renderSaves(), /data-action="saves-import"/)
+  assert.match(s.renderSaves(), /Import is only possible[^]*data-action="saves-use"/)
+
+  const hint = /There are no readable saves here/
+  const backups = [{ id: 'damaged', slots: 4, readable: 0, created: 3, reason: 'Before import' }, { id: 'full', slots: 4, readable: 4, created: 2, reason: 'Manual backup' }]
+  s.saveOverview = { dataDir: 'A', current: { slots: 0, newest: null }, backups }
+  assert.match(s.renderSaves(), hint)
+  s.saveOverview.current.slots = 1
+  assert.doesNotMatch(s.renderSaves(), hint)
+  s.saveOverview = { dataDir: 'A', current: { slots: 0, newest: null }, backups: backups.slice(0, 1) }
+  assert.doesNotMatch(s.renderSaves(), hint)
+  assert.deepEqual(s.requests, [])
 })
 
 test('a data folder change refreshes only bindings that follow the default location', async () => {

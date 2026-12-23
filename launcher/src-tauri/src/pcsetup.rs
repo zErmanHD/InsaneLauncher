@@ -30,11 +30,11 @@ include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
 pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 
-// The v0.9.0 shader pack (wide lighting tiles PR #3916 + guarded ray-query replacements).
+// The v0.9.1 shader pack (road headlight ring pixel shader + local-shadow tile compute fixes).
 // Pin one digest over the sorted release manifest (name, NUL, binary SHA-256), including
 // the guarded variant. Regenerate with bundled_shader_fingerprint when shipping changed
 // replacements. Launcher-only builds never read Cargo's DXC outputs.
-const SHADER_PACK_SHA256: &str = "03e8773e743584e3a0e762ad6f9ba4a841188eb80fc4dfc84c0a62004b7a8744";
+const SHADER_PACK_SHA256: &str = "13277d74a88d40a25df4e5f1f96f36f460bc4d808d1c6469ad652af2e1fd3ef7";
 
 fn shader_fingerprint(dir: &Path, names: &[&str]) -> Result<String> {
     shader_fingerprint_with(dir, names, |_| None)
@@ -87,6 +87,12 @@ fn bundled_names() -> Vec<&'static str> {
 
 fn bundled_fingerprint(dir: &Path) -> Result<String> {
     shader_fingerprint(dir, &bundled_names())
+}
+
+/// Every file of this release's pack with its exact contents, variant included.
+fn bundled_pack_complete(dir: &Path, expected: &str) -> bool {
+    // The game loads extra files too, and the digest does not cover them.
+    bundled_fingerprint(dir).is_ok_and(|hash| hash == expected) && only_bundled_members(dir)
 }
 
 // The v0.7.1 updater copied the new DXIL but skipped these declarations.
@@ -379,9 +385,21 @@ fn bundled_shader_issue(config: &Config, dir: &Path, launcher_build: &str) -> Op
     })
 }
 
+/// Older shader files are right for an older vodka.exe. A known other release
+/// is the subject of [`core_mismatch`], so only judge this launcher's own core
+/// and builds without a stamp.
+fn old_custom_shaders(config: &Config, root: &Path, launcher_build: &str) -> Option<Check> {
+    let check = shaders::check_old_custom_folder(config, root)?;
+    let runtime = crate::updater::installed_build_id(&config.paths.larp_exe);
+    (!matches!(SelectedRuntime::of(runtime, launcher_build), SelectedRuntime::Unpaired(Some(_)))).then_some(check)
+}
+
 /// Read-only preflight for Play and Prepare Shaders. Health also checks
 /// integrity on dev launchers, but never pairs them by release stamp.
 pub(crate) fn shader_pack_warning(config: &Config, root: &Path, launcher_build: &str) -> Option<String> {
+    if let Some(check) = old_custom_shaders(config, root, launcher_build) {
+        return Some(check.detail);
+    }
     let dir = root.join("shader-replace");
     if launcher_build == "dev"
         || (!config.paths.shader_replace.as_os_str().is_empty() && config.paths.shader_replace != dir)
@@ -398,6 +416,9 @@ pub(crate) fn shader_pack_warning(config: &Config, root: &Path, launcher_build: 
 pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     let dir = root.join("shader-replace");
     let launcher_build = env!("VODKA_BUILD_ID");
+    if let Some(check) = old_custom_shaders(config, root, launcher_build) {
+        return check;
+    }
     if !config.paths.shader_replace.as_os_str().is_empty()
         && (launcher_build == "dev" || config.paths.shader_replace != dir)
     {
@@ -877,6 +898,22 @@ mod shared_tests {
             fs::write(dir.join(name), embedded(name).unwrap_or(fixture.as_bytes())).unwrap();
         }
         bundled_fingerprint(dir).unwrap()
+    }
+
+    #[test]
+    fn a_complete_pack_holds_this_release_and_nothing_else() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shader-replace");
+        assert!(!bundled_pack_complete(&dir, ""), "a folder that cannot be listed");
+        let expected = fixture_pack(&dir);
+        assert!(bundled_pack_complete(&dir, &expected));
+        assert!(!bundled_pack_complete(&dir, SHADER_PACK_SHA256));
+        for extra in ["0123456789abcdef.hlsl", "0123456789abcdef.compute.dxil", ".shader-pack-version"] {
+            fs::write(dir.join(extra), b"extra").unwrap();
+            assert!(!bundled_pack_complete(&dir, &expected), "{extra}");
+            fs::remove_file(dir.join(extra)).unwrap();
+        }
+        assert!(bundled_pack_complete(&dir, &expected));
     }
 
     fn remove_sidecars(dir: &Path) -> Vec<&'static str> {

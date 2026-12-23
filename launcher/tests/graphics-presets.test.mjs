@@ -4,10 +4,10 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
-import { defaultUpscalerMode, launchFields, outputSize, segmentedTitleControls } from '../src/controls.ts'
+import { defaultUpscalerMode, launchFields, outputSize, radeonNeuralFields, rtxNeuralFields, segmentedTitleControls } from '../src/controls.ts'
 
 const source = modules.find(m => m.fileName === 'graphics-presets.ts')
-const names = ['runtimeInstallStatus', 'runtimePercent', 'drawRuntimeProgress', 'frameGenProvider', 'warnNeuralRendering', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'selectedFrameGenProvider', 'neuralRenderingWarning', 'settingValue', 'dlssFgStackState', 'renderPresetRow', 'graphicsSummary',
+const names = ['isAmdGpu', 'fsrMultiFrame', 'runtimeInstallStatus', 'runtimePercent', 'drawRuntimeProgress', 'frameGenProvider', 'warnNeuralRendering', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'selectedFrameGenProvider', 'neuralRenderingWarning', 'settingValue', 'dlssFgStackState', 'renderPresetRow', 'graphicsSummary',
   'applySetupFix', 'recommendedPreset', 'frameGenerationOptions', 'frameGeneratorNotes', 'selectedRuntimes', 'runtimePlan', 'vendor', 'isTitleModified',
   'renderConsoleProfileControl', 'renderChoices', 'renderSegmentedHtml', 'renderLaunchFieldRow', 'fields',
   'displayChoice', 'renderPlayProfiles', 'renderDlssRuntimeCallouts', 'defaultResolutionLabel', 'formatChoiceLabel']
@@ -28,7 +28,7 @@ function fixture(arch = 'ampere') {
     settingsLoaded: true, hardwarePending: false, hardware: { arch, vramBytes: 12 * 2 ** 30, displayWidth: 1920, displayHeight: 1080 },
     definitions: new Map(advanced.map(([, key]) => [key, { key, advanced: true }])),
     values: { frame_rate: '40', motion_blur: 'on', depth_of_field: 'off', hdr: 'on', gamma: '10', panel_scale: '75%' },
-    hdrSliderFields: [], writes: [], pendingSettingWrites: {}, packages: [], runtimesChecked: true,
+    hdrSliderFields: [], radeonNeuralFields, rtxNeuralFields, writes: [], pendingSettingWrites: {}, packages: [], runtimesChecked: true,
     t, tx: t, listSeparator: () => ', ', esc: String, icons: {}, launchFields, consoleField: launchFields.find(f => f.key === 'console'),
     isLaunchModified: () => false, defaultUpscalerMode, outputSize, segmentedTitleControls,
     isNvidiaGpu: () => arch !== 'rdna3', isBusyProcess: () => false, getFieldDimState: () => ({ disabled: false }),
@@ -212,11 +212,11 @@ test('leaving Pro from the console row gives back the values chosen before Pro a
     const app = fixture('blackwell')
     app.tab = 'Settings'
     app.config.launch.console = 'series-x'
-    const before = { ray_reconstruction: 'on', reflex: 'on', texture_streaming_quality: 'high', bvh_quality: 'high' }
+    const before = { ray_reconstruction: 'on', reflex: 'on', texture_streaming_quality: 'medium', bvh_quality: 'high' }
     Object.assign(app.values, before)
     app.applyConsoleProfile('ps5-pro')
     assert.equal(app.activeConsoleProfile(), 'ps5-pro')
-    assert.equal(app.settingValue('texture_streaming_quality'), 'medium')
+    assert.equal(app.settingValue('texture_streaming_quality'), 'high')
     app.values.water_quality = 'low'
     app.applyConsoleProfile(id)
     assert.equal(app.activeConsoleProfile(), id)
@@ -237,7 +237,7 @@ test('leaving Pro ignores the values saved before Pro in another profile or data
     const app = fixture('blackwell')
     app.tab = 'Settings'
     app.config.launch.console = 'series-x'
-    Object.assign(app.values, { ray_reconstruction: 'on', texture_streaming_quality: 'high' })
+    Object.assign(app.values, { ray_reconstruction: 'on', texture_streaming_quality: 'medium' })
     app.applyConsoleProfile('ps5-pro')
     change(app)
     app.applyConsoleProfile('series-x')
@@ -245,6 +245,80 @@ test('leaving Pro ignores the values saved before Pro in another profile or data
     assert.equal(app.settingValue('ray_reconstruction'), 'default')
     assert.equal(app.settingValue('texture_streaming_quality'), 'default')
   }
+})
+
+test('previous 0.9.0 Pro profiles keep generation-specific ownership on downgrade and overrides', () => {
+  const legacyValues = {
+    reflection_quality: 'high',
+    volumetrics_quality: 'medium',
+    texture_streaming_quality: 'medium',
+    ped_max_texture_quality: 'high',
+    ped_prop_max_texture_quality: 'high',
+    weapon_max_texture_quality: 'medium',
+    vrs_enabled: 'on',
+  }
+  for (const id of ['series-x', 'series-s']) {
+    const app = fixture('blackwell')
+    app.tab = 'Settings'
+    app.applyConsoleProfile('ps5-pro')
+    // Simulate a saved 0.9.0 Pro profile reloaded on a fresh launcher session
+    // where the user had manually upgraded reflection_quality and full_reflections.
+    const savedValues = { ...app.values, ...legacyValues, reflection_quality: 'ultra', full_reflections: 'on', water_quality: 'low' }
+    const fresh = fixture('blackwell')
+    fresh.tab = 'Settings'
+    fresh.config.launch.console = 'series-x'
+    Object.assign(fresh.values, savedValues)
+    assert.equal(fresh.activeConsoleProfile(), 'ps5-pro')
+    assert.deepEqual(Array.from(fresh.experimentalOverrides()).sort(), ['reflection_quality', 'water_quality'])
+    fresh.applyConsoleProfile(id)
+    assert.equal(fresh.activeConsoleProfile(), id)
+    for (const key of Object.keys(legacyValues)) {
+      const expected = key === 'reflection_quality' ? 'ultra' : 'default'
+      assert.equal(fresh.settingValue(key), expected, key)
+    }
+    assert.equal(fresh.settingValue('bvh_quality'), 'default')
+    assert.equal(fresh.settingValue('full_reflections'), 'on')
+    assert.equal(fresh.settingValue('water_quality'), 'low')
+    assert.deepEqual(Array.from(fresh.experimentalOverrides()).sort(), ['reflection_quality', 'water_quality'])
+  }
+
+  // Current 0.9.1 Pro keeps its generation when the user tweaks four of the seven
+  // changed settings back to old values, both with beforePro tracked and after reload.
+  const fourTweaks = {
+    reflection_quality: 'high',
+    volumetrics_quality: 'medium',
+    texture_streaming_quality: 'medium',
+    vrs_enabled: 'on',
+  }
+  const tracked = fixture('blackwell')
+  tracked.tab = 'Settings'
+  tracked.config.launch.console = 'series-x'
+  Object.assign(tracked.values, { reflection_quality: 'low', vrs_enabled: 'off' })
+  tracked.applyConsoleProfile('ps5-pro')
+  Object.assign(tracked.values, fourTweaks)
+  assert.equal(tracked.activeConsoleProfile(), 'ps5-pro')
+  assert.deepEqual(Array.from(tracked.experimentalOverrides()).sort(), Object.keys(fourTweaks).sort())
+  const reloadedValues = { ...tracked.values }
+  tracked.applyConsoleProfile('series-x')
+  for (const [key, value] of Object.entries(fourTweaks)) {
+    assert.equal(tracked.settingValue(key), value, key)
+  }
+  assert.equal(tracked.settingValue('full_reflections'), 'default')
+  assert.equal(tracked.settingValue('bvh_quality'), 'default')
+
+  // Even after a restart (no beforePro), four tweaks still stay current-generation.
+  const reloaded = fixture('blackwell')
+  reloaded.tab = 'Settings'
+  reloaded.config.launch.console = 'series-x'
+  Object.assign(reloaded.values, reloadedValues)
+  assert.equal(reloaded.activeConsoleProfile(), 'ps5-pro')
+  assert.deepEqual(Array.from(reloaded.experimentalOverrides()).sort(), Object.keys(fourTweaks).sort())
+  reloaded.applyConsoleProfile('series-x')
+  for (const [key, value] of Object.entries(fourTweaks)) {
+    assert.equal(reloaded.settingValue(key), value, key)
+  }
+  assert.equal(reloaded.settingValue('full_reflections'), 'default')
+  assert.equal(reloaded.settingValue('bvh_quality'), 'default')
 })
 
 test('Radeon treats imported DLSS generation as Auto, limits it to 2× and keeps the saved preference for Undo', () => {
@@ -301,7 +375,7 @@ test('smart 2x requires verified runtimes for older RTX, respects Linux pins and
       assert.equal(fg.settings.frame_generator, unlock || ['ada', 'blackwell'].includes(arch) ? 'dlss' : 'fsr')
     }
     const off = app.smartFrameGeneration(false)
-    assert.ok(!('useMfgUnlocker' in off.launch), 'turning frame generation off keeps the unlocker ready for F10')
+    assert.ok(!('useMfgUnlocker' in off.launch), 'turning frame generation off preserves the unlocker preference')
     assert.equal(off.settings.frame_generation, 'default')
     app.config.linux = { pins: { upscaler: 'fsr', upscaler_mode: 'balanced', frame_generation: 'off' } }
     app.applyGraphicsPreset('quality')

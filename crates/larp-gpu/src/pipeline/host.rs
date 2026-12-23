@@ -1162,6 +1162,8 @@ pub(crate) struct HostPipeline {
     built: BuiltPipeline,
     /// Record-time decisions for the final selection of stages and translations.
     pub(crate) indirect: crate::indirect::PipelineFlags,
+    /// The raw reflection form of one of Beer RR's five programs.
+    pub(crate) raw: Option<Box<super::rr_raw::RawSibling>>,
     /// Whether any thread has finished binding the PSO yet ([`FirstBind`]).
     pub(crate) first_bind: FirstBind,
     pub(crate) static_data_params: u64,
@@ -1527,9 +1529,47 @@ impl HostPipeline {
             crate::draw::promoted_content_replay_enabled().then_some(static_data_params),
         );
         let indirect = crate::indirect::PipelineFlags::new(&built.stages);
+        let raw = match &built.stages[..] {
+            [stage] if built.compute => super::rr_raw::RawSibling::of(stage, &built.root),
+            _ => None,
+        };
         Some(HostPipeline {
-            built, indirect, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs,
+            built, indirect, raw, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs,
         })
+    }
+}
+
+impl HostPipeline {
+    /// The pipeline a dispatch under `token` runs: the raw form while the frame is raw.
+    #[inline]
+    pub(crate) fn bound_pso(&self, token: crate::rrraw::state::Token) -> &ID3D12PipelineState {
+        self.raw.as_ref().and_then(|raw| raw.bound(token)).unwrap_or(&self.pso)
+    }
+
+    pub(crate) fn raw_program(&self) -> Option<u64> {
+        self.raw_programs().next()
+    }
+
+    pub(crate) fn raw_programs(&self) -> impl Iterator<Item = u64> + Clone + '_ {
+        self.stages.iter().filter_map(super::rr_raw::program_of)
+    }
+
+    pub(crate) fn raw_executed(
+        &self,
+        list: &crate::host::HostList,
+        program: u64,
+        token: crate::rrraw::state::Token,
+        boot: Option<crate::rrraw::state::BootFrame>,
+        pso: usize,
+    ) {
+        use crate::rrraw::state::{BootNote, Taint, boot_note, note_bound, taint};
+        let sibling = self.raw.as_ref().and_then(|raw| raw.bound(token)).is_some_and(|raw| raw.as_raw() as usize == pso);
+        match boot {
+            Some(frame) => boot_note(list, frame, BootNote::Dispatch { program, sibling }),
+            None if sibling => note_bound(program, token),
+            None if token.raw => taint(Taint::Refused(crate::rrraw::SIBLING_ABSENT)),
+            None => {}
+        }
     }
 }
 

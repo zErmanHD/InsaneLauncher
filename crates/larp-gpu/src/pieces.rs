@@ -267,6 +267,9 @@ fn kind_of(vtable: usize) -> Kind {
 struct Piece {
     /// Which making this is (an older upload still preparing cannot publish).
     id: u64,
+    /// A compute alias may name this piece only after its first upload
+    /// is queued. The object index is needed earlier for retirement.
+    ready: bool,
     /// The slot of its buffer, its offset there and its bytes (on 256).
     slot: u32,
     offset: u64,
@@ -291,6 +294,13 @@ struct Piece {
 }
 
 impl Piece {
+    fn queued(&mut self, refill: Option<u64>) {
+        // A refill can start at zero while the first upload is still in flight.
+        if refill.is_none() {
+            self.ready = true;
+        }
+    }
+
     fn meets(&self, a: usize, b: usize) -> bool {
         self.system < b && a < self.system + self.used.max(1)
     }
@@ -439,6 +449,12 @@ impl State {
 
     fn current(&self, address: u64, id: u64) -> Option<&Piece> {
         self.pieces.get(&address).filter(|p| p.id == id)
+    }
+
+    fn alias(&self, object: usize) -> Option<(u64, &Piece)> {
+        let &address = self.by_object.get(&object)?;
+        let piece = self.pieces.get(&address)?;
+        piece.ready.then_some((address, piece))
     }
 
     /// Live pieces whose system range meets `[a, b)`, by address.
@@ -894,8 +910,8 @@ fn said_once(once: &'static std::sync::Once, text: &'static str) {
 /// replaced by the front end). Memory in the arena gets a piece: its
 /// address, which the object's +0x38 holds from now on, its bytes as they
 /// are now on their way up. None for memory outside the arena, and
-/// (counted) when the card or the range has no room: the buffer is then
-/// served from title memory as any other.
+/// (counted) when the card or the range has no room or the first upload
+/// fails: the buffer is then served from title memory as any other.
 pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;
@@ -956,6 +972,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             address,
             Piece {
                 id,
+                ready: len == 0,
                 slot,
                 offset,
                 len: plen,
@@ -976,14 +993,31 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         s.by_object.insert(object, address);
         (address, id)
     };
+    let uploaded = go_up(address, id, system, len, None);
+    #[cfg(feature = "diagnostics")]
+    add(MADE_US, began.elapsed().as_micros() as u64);
+    let address = initial_address(&STATE, address, id, uploaded)?;
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
     add(MADE_BYTES, len as u64);
-    #[cfg(feature = "diagnostics")]
-    add(MADE_US, began.elapsed().as_micros() as u64);
     Some(address)
+}
+
+/// A failed first upload must not expose old buffer contents. Preparation
+/// ran without the table lock, so the address may already have a new owner.
+fn initial_address(table: &Mutex<Option<State>>, address: u64, id: u64, uploaded: bool) -> Option<u64> {
+    if uploaded {
+        return Some(address);
+    }
+    add(REFUSED, 1);
+    let mut g = table.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = g.as_mut()
+        && s.current(address, id).is_some()
+    {
+        s.release(address);
+    }
+    None
 }
 
 /// The piece made at `address` was not used after all (the title's
@@ -1015,19 +1049,20 @@ pub fn ended(object: usize, system: usize) {
     }
 }
 
-/// `len` bytes of the system copy at `system` go up to `at` bytes into the
-/// piece `id` at `address`. Only publish if the same piece is still live
-/// after preparing the upload.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+/// Send `len` bytes at `system` to piece `id` at `address`. Only a refill
+/// has an offset (possibly zero). Publish only if the piece is still live
+/// after preparing the upload. Returns false when nothing was queued for
+/// a nonempty range. A refill keeps its existing piece in that case.
+fn go_up(address: u64, id: u64, system: usize, len: usize, refill: Option<u64>) -> bool {
     if len == 0 {
-        return;
+        return true;
     }
     let mut reservation = reserve(&PENDING, &DRAINED, len as u64, || add(WAITS, 1));
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        return;
+        return false;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
@@ -1040,21 +1075,22 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if !read {
         add(UNREADABLE, 1);
     }
-    let g = state();
-    let Some(s) = g.as_ref() else { return };
-    let Some(piece) = s.current(address, id) else { return };
-    let Some(destination) = s.buffers.get(&piece.slot) else { return };
+    let mut g = state();
+    let Some(s) = g.as_mut() else { return false };
+    let Some(piece) = s.pieces.get_mut(&address).filter(|p| p.id == id) else { return false };
+    let Some(destination) = s.buffers.get(&piece.slot) else { return false };
     let copy = crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to: destination.resource.clone(),
         from: buffer,
         offset,
-        at: piece.offset + at,
+        at: piece.offset + refill.unwrap_or(0),
         len: len as u64,
     };
     // Do not let release or reuse intervene between validation and publication.
     reservation.publish(copy, piece.span.clone());
-    drop(g);
+    piece.queued(refill);
+    true
 }
 
 /// `LARP_PIECES_READ_IN_PLACE` (on unless `0`, `off` or `false`): a
@@ -1488,7 +1524,7 @@ pub(crate) fn filled(system: usize, len: usize) {
         add(FILLS_NO_PIECE, 1);
     }
     for (address, id, from, n, at) in found {
-        go_up(address, id, from, n, at);
+        go_up(address, id, from, n, Some(at));
         add(FILLS, 1);
         add(FILL_BYTES, n as u64);
     }
@@ -1838,6 +1874,7 @@ mod tests {
             address,
             Piece {
                 id: address,
+                ready: true,
                 slot: 0,
                 offset: address,
                 len: (used as u64).max(1).next_multiple_of(UNIT),
@@ -1856,6 +1893,54 @@ mod tests {
         for part in system / REACH..=(system + used.max(1) - 1) / REACH {
             s.by_system.entry(part).or_default().push(address);
         }
+    }
+
+    #[test]
+    fn pending_piece_can_be_retired_but_not_aliased() {
+        let mut s = State::default();
+        insert(&mut s, UNIT, REACH, 32);
+        s.pieces.get_mut(&UNIT).unwrap().ready = false;
+        assert!(s.alias(UNIT as usize).is_none());
+        assert_eq!(s.by_object.get(&(UNIT as usize)), Some(&UNIT));
+        s.pieces.get_mut(&UNIT).unwrap().queued(Some(0));
+        assert!(s.alias(UNIT as usize).is_none());
+        s.pieces.get_mut(&UNIT).unwrap().queued(None);
+        assert_eq!(s.alias(UNIT as usize).unwrap().0, UNIT);
+        s.pieces.get_mut(&UNIT).unwrap().queued(Some(16));
+        assert_eq!(s.alias(UNIT as usize).unwrap().0, UNIT);
+    }
+
+    #[test]
+    fn failed_initial_upload_retires_only_the_piece_that_failed() {
+        let mut s = State::default();
+        insert(&mut s, UNIT, REACH - 1, 2);
+        let p = s.pieces.get_mut(&UNIT).unwrap();
+        p.ready = false;
+        p.queued(Some(0)); // A refill was published before the initial allocation failed.
+        assert!(s.alias(UNIT as usize).is_none());
+        let started = crate::host::submissions().0;
+        let table = Mutex::new(Some(s));
+        assert_eq!(initial_address(&table, UNIT, UNIT, false), None);
+        {
+            let mut g = table.lock().unwrap();
+            let s = g.as_mut().unwrap();
+            assert!(s.pieces.is_empty() && s.by_object.is_empty() && s.by_system.is_empty());
+            assert_eq!(s.resting.len(), 1);
+            let (until, rest) = s.resting.front().unwrap();
+            assert!(*until >= started);
+            assert!(matches!(rest, Rest::Units(0, 1, 1, None)));
+            insert(s, UNIT, REACH, 32);
+            s.pieces.get_mut(&UNIT).unwrap().id = UNIT + 1;
+        }
+        // An older completion must not release a replacement at the same address.
+        assert_eq!(initial_address(&table, UNIT, UNIT, false), None);
+        assert_eq!(initial_address(&table, UNIT, UNIT + 1, true), Some(UNIT));
+        let g = table.lock().unwrap();
+        let s = g.as_ref().unwrap();
+        assert!(s.current(UNIT, UNIT + 1).is_some());
+        assert_eq!(s.by_object.get(&(UNIT as usize)), Some(&UNIT));
+        assert_eq!(s.meeting(REACH, REACH + 32), [UNIT]);
+        assert_eq!(s.resting.len(), 1);
     }
 
     #[test]
@@ -2114,11 +2199,11 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
     }
     let g = state();
     let s = g.as_ref()?;
-    let Some(&address) = s.by_object.get(&object) else {
+    let Some((address, piece)) = s.alias(object) else {
         add(ALIAS_NO_PIECE, 1);
         return None;
     };
-    if s.at(address).is_some_and(|(a, p)| address - a + size > p.len) {
+    if size > piece.len {
         add(ALIAS_PAST_END, 1);
     }
     Some(address)

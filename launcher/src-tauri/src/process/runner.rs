@@ -206,7 +206,7 @@ impl Runner {
         let vendor = hardware.vendor_id;
         let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
         self.check_cancelled()?;
-        let first = planned(&ctx, &config, &root, kind, false)?;
+        let mut first = planned(&ctx, &config, &root, kind, false)?;
         self.check_cancelled()?;
         let overrides = if kind == Kind::Play {
             let changes = ctx.settings_changes(&config, changes);
@@ -227,6 +227,16 @@ impl Runner {
             status: Status::starting(kind),
             attempt,
         };
+        let base = base.to_owned();
+        let user_details = std::env::var_os(gpu_details::SWITCH);
+        if gpu_details::apply(&mut first, kind, &config.launch, &base, user_details.as_deref()) {
+            output.note("Light GPU crash details are on for this run (LARP_D3D12_DRED=hw) because an earlier one ended in a graphics failure. You can turn this off in Settings → Advanced.");
+            output
+                .history
+                .lock()
+                .unwrap()
+                .adjusted(attempt, "LARP_D3D12_DRED=hw (after a graphics failure)");
+        }
         let runner = self.clone();
         let operation = slot.take().expect("start reserved the operation");
         output.message(format!("Starting {}", kind.label()));
@@ -262,6 +272,12 @@ impl Runner {
             // A signal delivery or wait error is a failure even after Stop.
             output.status.cancelled =
                 cancelled && result.as_ref().err().is_none_or(|e| e.is::<Cancelled>());
+            if kind == Kind::Play
+                && !output.status.cancelled
+                && result.as_ref().is_ok_and(|report| report.exit.success())
+            {
+                gpu_details::after_run(&base, &config.launch, user_details.as_deref(), None);
+            }
             let message = if output.status.cancelled {
                 if kind == Kind::Play {
                     "Game stopped".into()
@@ -319,8 +335,18 @@ impl Runner {
                         if kind == Kind::Profile && report.exit.code() == Some(2) {
                             "NVIDIA shader profile requires administrator rights".into()
                         } else {
-                            let (message, startup_error, crash) =
+                            let (message, startup_error, mut crash) =
                                 diagnose_exit(kind, &report, &root, &config.paths.data_dir, vendor);
+                            if let Some(crash) = &mut crash
+                                && gpu_details::after_run(
+                                    &base,
+                                    &config.launch,
+                                    user_details.as_deref(),
+                                    Some(crash.id),
+                                )
+                            {
+                                crash.details_follow();
+                            }
                             output.status.startup_error = startup_error;
                             output.status.crash = crash;
                             if let Some(hint) =

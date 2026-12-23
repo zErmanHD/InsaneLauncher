@@ -10,6 +10,14 @@ Treat three caches separately.
 
 A binary rebuild can change the manifest while preserving driver blobs. Never promise zero recompilation from the list of touched directories. Keep compatible data. Do not clear the player's cache to simulate a cold start.
 
+## Changing one shader
+
+A bug in one shader is fixed in that shader. The cost for players is small, so it is no reason to postpone the fix.
+
+- A file in `shaders/replace/` changes only the program it names. Everything else stays as it was.
+- A change in `crates/larp-shader` needs the translation table regenerated with `shader-manifest` before a release. With a current table, players rebuild only the programs whose output changed.
+- Report how many programs change for each vendor. A change that alters most of them means a long preparation for every player and needs the maintainer's approval first.
+
 ## Before requesting a human playtest
 
 Use the deployed package and the same adapter, working directory, shader replacements, configuration and cache path as the launcher's [child process](../../launcher/src-tauri/src/process.rs). Use the normal launcher save and cache for local handoff. Check disk space and ensure the player is idle.

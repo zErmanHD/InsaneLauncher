@@ -21,31 +21,27 @@ fn overview_and_preview_are_read_only_and_use_real_display_names() {
     assert!(backup::snapshot(&title, Reason::Manual).is_err());
     assert!(!data.exists());
 
-    write(&title.join(LEGACY), b"legacy");
-    write(
-        &title.join("saves/profile/game/SARC0001/.display"),
-        b"First",
-    );
-    set_date(&title.join(LEGACY), 100);
+    let game = title.join(PLAYED);
+    write(&game.join("SARC0001/save"), b"legacy");
+    write(&game.join("SARC0001/.display"), b"First");
+    set_date(&game.join("SARC0001/save"), 100);
     assert_eq!(
         current_saves(&data).unwrap().label.as_deref(),
         Some("First")
     );
-    let dir = write_version(
-        &title.join("saves/profile/game"),
-        "SARC0002",
-        "v1",
-        &["blob"],
-    );
+    let dir = write_version(&game, "SARC0002", "v1", &["blob"]);
     let manifest = dir.join("manifest");
     write(
         &manifest,
         &save_layout::manifest("SARC0002", "Latest", &["save"]),
     );
     set_date(&manifest, 200);
+    // Newer, but of a profile the game does not use.
+    write(&title.join(LEGACY), b"other");
     let current = current_saves(&data).unwrap();
     assert_eq!(current.path, title.join("saves"));
     assert_eq!((current.slots, current.newest), (2, Some(200)));
+    assert_eq!(current.other_profiles, 1);
     assert_eq!(current.label.as_deref(), Some("Latest"));
     set_date(&manifest, 100);
     assert_eq!(current_saves(&data).unwrap().label, None);
@@ -57,20 +53,14 @@ fn overview_and_preview_are_read_only_and_use_real_display_names() {
 }
 
 #[test]
-fn confirmed_import_replaces_matching_slots_and_restore_can_be_undone() {
+fn confirmed_import_fills_an_empty_folder_and_restore_can_be_undone() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
     let title = data.join(TITLE);
     let active = title.join("saves");
     let source = temp.path().join("source");
     let incoming = source.join(TITLE).join("saves");
-    write(&title.join(LEGACY), b"active");
-    write(&active.join("profile/game/SARC0002/save"), b"keep");
-    write(
-        &active.join("elsewhere/game/SARC0001/save"),
-        b"other profile",
-    );
-    let original = snapshot(&active);
+    fs::create_dir_all(active.join("profile/game")).unwrap();
     let version = write_version(&incoming.join("profile/game"), "SARC0001", "v1", &["old"]);
     set_date(&version.join("manifest"), 100);
     write(&incoming.join("profile/game/SARC0003/save"), b"another");
@@ -78,52 +68,33 @@ fn confirmed_import_replaces_matching_slots_and_restore_can_be_undone() {
     let before = snapshot(temp.path());
     let plan = preview(&source, &data).unwrap();
     assert_eq!(snapshot(temp.path()), before);
-    assert_eq!((plan.slots, plan.newest, plan.older), (2, Some(200), true));
-    assert_eq!(
-        plan.replaced_slots,
-        [Slot {
-            profile: "profile".into(),
-            title: "game".into(),
-            name: "SARC0001".into()
-        }]
-    );
+    assert_eq!((plan.slots, plan.newest, plan.older), (2, Some(200), false));
+    assert!(plan.replaced_slots.is_empty());
     let confirmed: ImportPreview =
         serde_json::from_value(serde_json::to_value(plan).unwrap()).unwrap();
     let imported = import(&source, &data, Some(&confirmed), Some("LarpCity")).unwrap();
     assert_eq!(imported.slots, 2);
-    let id = imported.backup_id.unwrap();
-    let previous = backup::lookup(&title, &id).unwrap();
+    let previous = backup::lookup(&title, &imported.backup_id.unwrap()).unwrap();
     assert_eq!(previous.reason, "Before import from LarpCity");
-    assert_eq!(previous.slots, 3);
-    assert_eq!(snapshot(&previous.path), original);
-    assert_eq!(current_saves(&data).unwrap().slots, 4);
-    assert_eq!(
-        fs::read(active.join("profile/game/SARC0002/save")).unwrap(),
-        b"keep"
-    );
-    assert_eq!(
-        fs::read(active.join("elsewhere/game/SARC0001/save")).unwrap(),
-        b"other profile"
-    );
-    assert_eq!(
-        modified_seconds(
-            &active
-                .join(version.strip_prefix(&incoming).unwrap())
-                .join("manifest")
-        ),
-        Some(100)
-    );
-    let merged = snapshot(&active);
-    let undo = backup::restore(&title, &id).unwrap().unwrap();
-    assert_eq!(snapshot(&active), original);
-    assert_eq!(snapshot(&previous.path), original);
+    assert_eq!(previous.slots, 0);
+    assert_eq!(snapshot(&active), snapshot(&incoming));
+    let manifest = active
+        .join(version.strip_prefix(&incoming).unwrap())
+        .join("manifest");
+    assert_eq!(modified_seconds(&manifest), Some(100));
+
+    let manual = backup::snapshot(&title, Reason::Manual).unwrap();
+    write(&active.join("profile/game/SARC0002/save"), b"later");
+    let played = snapshot(&active);
+    let undo = backup::restore(&title, &manual.id).unwrap().unwrap();
+    assert_eq!(snapshot(&active), snapshot(&manual.path));
     let list = backup::list(&title).unwrap();
-    assert_eq!(list.len(), 2);
+    assert_eq!(list.len(), 3);
     assert_eq!(list[0].id, undo);
     assert_eq!(list[0].reason, "Before restore");
-    assert_eq!(list[0].slots, 4);
+    assert_eq!(list[0].slots, 3);
     backup::restore(&title, &undo).unwrap();
-    assert_eq!(snapshot(&active), merged);
+    assert_eq!(snapshot(&active), played);
 }
 
 #[test]
@@ -191,10 +162,54 @@ fn manual_and_update_backups_preserve_dates_and_do_not_migrate_config() {
     assert_eq!(list[1].id, manual.id);
     backup::restore(&title, &manual.id).unwrap();
     assert_eq!(fs::read(title.join(LEGACY)).unwrap(), b"before");
-    assert_eq!(current_saves(&data).unwrap().newest, Some(100));
+    assert_eq!(story_slots(&title.join("saves")).1, 100);
     write(&config, b"invalid");
     assert!(before_update(base, "2.0").is_err());
     assert_eq!(backup::list(&title).unwrap().len(), 3);
+}
+
+#[test]
+fn a_full_drive_is_named_with_the_way_out() {
+    let error = |kind| anyhow::Error::from(io::Error::from(kind)).context("Copying");
+    let full = backup::full_drive(error(io::ErrorKind::StorageFull), Path::new("D:/data"));
+    let text = format!("{full:#}");
+    assert!(text.contains("D:/data is full. Free up space"), "{text}");
+    let other = backup::full_drive(error(io::ErrorKind::PermissionDenied), Path::new("D:/data"));
+    assert_eq!(other.to_string(), "Copying");
+}
+
+#[test]
+fn only_a_complete_backup_counts_as_readable() {
+    let temp = tempfile::tempdir().unwrap();
+    let title = temp.path();
+    for slot in ["SARC0001", "SARC0002"] {
+        write(&title.join(PLAYED).join(slot).join("save"), b"story");
+    }
+    let backup = backup::snapshot(title, Reason::Manual).unwrap();
+    let readable = || backup::lookup(title, &backup.id).unwrap().readable;
+    assert_eq!(readable(), 2);
+    let game = title.join(&backup.id).join(PLAYED);
+    fs::remove_file(game.join("SARC0002/save")).unwrap();
+    assert_eq!(readable(), 0);
+}
+
+#[test]
+fn no_backup_is_ever_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let title = temp.path();
+    write(&title.join(LEGACY), b"now");
+    for day in 1..=30u64 {
+        let id = format!("saves-backup-v1-{}", day * 86_400_000_000_000);
+        let record = serde_json::json!({ "id": id, "reason": "Manual backup", "slots": 1 });
+        write(&title.join(&id).join(LEGACY), b"old");
+        write(
+            &title.join(&id).join("backup.json"),
+            &serde_json::to_vec(&record).unwrap(),
+        );
+    }
+    let latest = backup::snapshot(title, Reason::Manual).unwrap();
+    backup::restore(title, &latest.id).unwrap();
+    assert_eq!(backup::list(title).unwrap().len(), 32);
 }
 
 #[test]

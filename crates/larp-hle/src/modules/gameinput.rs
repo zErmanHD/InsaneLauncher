@@ -399,6 +399,27 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 /// Virtual key for the performance overlay. Zero leaves every key to the game.
 static PERF_KEY: AtomicU8 = AtomicU8::new(0x78);
 
+static FIRST_PERSON_KEY: AtomicU8 = AtomicU8::new(0x76);
+
+pub(crate) fn menu_key() -> u8 {
+    larp_gpu::overlay::advisor::menu_key()
+}
+
+pub(crate) fn set_menu_key(vk: u8) {
+    larp_gpu::overlay::advisor::set_menu_key(vk);
+    mnk::refresh_flight_keys();
+}
+
+pub(crate) fn set_first_person_key(vk: u8) {
+    if FIRST_PERSON_KEY.swap(vk, Ordering::Relaxed) != vk {
+        mnk::refresh_flight_keys();
+    }
+}
+
+pub(crate) fn shortcut(vk: u8) -> bool {
+    vk != 0 && (vk == menu_key() || vk == FIRST_PERSON_KEY.load(Ordering::Relaxed) || is_perf_key(vk))
+}
+
 pub(crate) fn is_perf_key(vk: u8) -> bool {
     vk != 0 && vk == PERF_KEY.load(Ordering::Relaxed)
 }
@@ -453,7 +474,7 @@ fn hotkeys_and_menu(
     back: crate::settings::BackPads,
     chord: bool,
 ) -> (Option<PadState>, Vec<KeyState>, u32) {
-    let keys = perf_key(keys, larp_gpu::overlay::perf::toggle);
+    let keys = perf_key(keys, crate::settings::cycle_overlay);
     let (pad, keys, menu_block) = menu_input(pad, keys, back, chord);
     (pad, alert_key(keys), menu_block)
 }
@@ -514,10 +535,41 @@ fn isolated_hotkeys() -> bool {
 fn performance_key_loads_from_picture_and_falls_back_to_f9() {
     if !isolated_hotkeys() { return }
     let path = std::env::temp_dir().join(format!("larp-panel-boot-{}.ini", std::process::id()));
-    for (value, key) in [("F12", 0x7b), ("disabled", 0), ("f10", 0x78), ("PgUp", 0x21), ("default", 0x78)] {
+    for (value, key) in [
+        ("F5", 0x74), ("F6", 0x75), ("F7", 0x76), ("F8", 0x77), ("F12", 0x7b),
+        ("disabled", 0), ("f10", 0x78), ("PgUp", 0x21), ("default", 0x78),
+    ] {
         std::fs::write(&path, format!("[picture]\npanel_key = {value}\n")).unwrap();
         crate::settings::load(path.clone());
         assert_eq!(PERF_KEY.load(Ordering::Relaxed), key, "{value}");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn shortcuts_share_the_registry_and_the_menu_remains_reachable() {
+    if !isolated_hotkeys() { return }
+    let path = std::env::temp_dir().join(format!("larp-shortcuts-{}.ini", std::process::id()));
+    let held = |vk| menu_held(&PadState::default(), &[KeyState { virtual_key: vk, ..Default::default() }], 0, false);
+    std::fs::write(&path, "menu_key = f1\npanel_key = f2\nfirst_person_key = off\n").unwrap();
+    crate::settings::load(path.clone());
+    assert_eq!(held(0x70), crate::settings::TOGGLE);
+    assert!(is_perf_key(0x71));
+    assert!(mnk::closing_key(0x70, crate::settings::TOGGLE));
+    assert_eq!(held(0x76), 0);
+    assert!(!shortcut(0x76));
+    set_menu_key(0x73);
+    assert_eq!(held(0x73), crate::settings::TOGGLE);
+    for alt in [0x12, 0xa4, 0xa5] {
+        let keys = [alt, 0x73].map(|virtual_key| KeyState { virtual_key, ..Default::default() });
+        assert_eq!(menu_held(&PadState::default(), &keys, 0, false), 0);
+        assert_eq!(menu_held(&PadState::default(), &keys, 0, true), crate::settings::TOGGLE);
+    }
+    for menu in ["off", "f2", "f8", "unknown"] {
+        std::fs::write(&path, format!("menu_key = {menu}\npanel_key = f2\n")).unwrap();
+        crate::settings::load(path.clone());
+        assert_eq!(held(0x79), crate::settings::TOGGLE);
+        assert_eq!(held(0x76), crate::settings::FIRST_PERSON);
     }
     std::fs::remove_file(path).unwrap();
 }
@@ -655,10 +707,12 @@ pub(crate) fn is_alt(vk: u8) -> bool {
 /// Menu inputs held on the host's pads (joined) and keyboard.
 fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Delete, Page Up, Page Down.
-    const KEYS: [(u8, u32); 11] = [
-        (0x79, menu::TOGGLE),
-        (0x76, menu::FIRST_PERSON),
+    // Leave Alt+F4 to the window even if F4 opens settings.
+    let alt = keys.iter().any(|k| is_alt(k.virtual_key));
+    let toggle = menu_key();
+    let shortcuts = [
+        (if alt && toggle == 0x73 { 0 } else { toggle }, menu::TOGGLE),
+        (FIRST_PERSON_KEY.load(Ordering::Relaxed), menu::FIRST_PERSON),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -679,14 +733,13 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
         (LEFT_SHOULDER, menu::PREV_PAGE),
         (RIGHT_SHOULDER, menu::NEXT_PAGE),
     ];
-    let mut held = KEYS
+    let mut held = shortcuts
         .iter()
-        .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
+        .filter(|(vk, _)| *vk != 0 && keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
     // Fullscreen owns Enter until it lifts. Mask only keyboard confirmation,
     // before joining the controller buttons below.
     thread_local! { static FULLSCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-    let alt = keys.iter().any(|k| is_alt(k.virtual_key));
     FULLSCREEN.set(held & menu::CONFIRM != 0 && (alt || FULLSCREEN.get()));
     if FULLSCREEN.get() {
         held &= !menu::CONFIRM;
@@ -856,7 +909,7 @@ fn menu_back_sources_remain_distinct() {
 // B is joined across devices. Leave it down if any visible source is a
 // fresh press, including a script sharing slot zero with a physical pad.
 fn filter_menu_input(pad: &mut PadState, keys: &mut Vec<KeyState>, back: u32, closing: u32, chord: bool) -> u32 {
-    keys.retain(|key| key.virtual_key != 0x76 && !mnk::closing_key(key.virtual_key, closing));
+    keys.retain(|key| key.virtual_key != FIRST_PERSON_KEY.load(Ordering::Relaxed) && !mnk::closing_key(key.virtual_key, closing));
     let mut pad_block = if back != 0 && back & !closing == 0 { B } else { 0 };
     if chord && closing & crate::settings::TOGGLE != 0 {
         pad_block |= VIEW | MENU;

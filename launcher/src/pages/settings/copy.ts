@@ -47,6 +47,18 @@ export const settingCopy: Record<string, SettingCopy> = {
     impact: { GPU: 2, VRAM: 2 },
     tag: 'Beta',
   },
+  ray_regeneration: {
+    label: 'Ray Regeneration',
+    description: 'Uses AMD FSR to clean up ray-traced reflections. Needs a Radeon RX 9000 and FSR upscaling.',
+    impact: { GPU: 2, VRAM: 2 },
+  },
+  raw_reflections: {
+    label: 'Raw reflections',
+    description:
+      'Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. If a fault ends them early, most of the FPS cost stays until you restart the game. Restart required.',
+    impact: { GPU: 2, VRAM: 1 },
+    tag: 'Beta',
+  },
   frame_generation: {
     label: 'Frame generation',
     description:
@@ -61,10 +73,10 @@ export const settingCopy: Record<string, SettingCopy> = {
   useMfgUnlocker: {
     label: 'Unlock frame generation',
     description:
-      'Enables DLSS Frame Generation on RTX 20 and 30 series, and 3× and 4× on RTX 40 series. RTX 50 series doesn’t need it. On RTX 20 and 30 series it loads with the game, so you can turn on DLSS Frame Generation in F10 without a restart. If openNR (DLSS 5) is on, it loads only when DLSS Frame Generation is already selected. Otherwise, switching to DLSS Frame Generation needs a restart.',
+      'Enables DLSS Frame Generation on RTX 20/30 when DLSS INT8 is off and unlocks 3×/4× Multi Frame Generation on RTX 40. RTX 40 at 2× and all RTX 50 modes work without it.',
   },
   reflex: {
-    label: 'NVIDIA Reflex',
+    label: 'Reflex / Anti-Lag 2',
     description:
       'Reduces input latency by keeping the CPU from queuing frames ahead of the GPU. Boost also holds GPU clocks high, at the cost of more power.',
     impact: { Latency: 3 },
@@ -128,7 +140,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   heat_haze: { label: 'Heat haze', description: 'Shimmer above hot roads and engines.', impact: { GPU: 1 } },
   neural_rendering: {
     label: 'Neural Rendering',
-    description: 'AI-enhanced lighting for RTX GPUs. Uses a lot of performance and VRAM.',
+    description: 'Experimental AI lighting for RTX GPUs and Radeon RX 7000/9000. Heavy on FPS and VRAM.',
     impact: { GPU: 3, VRAM: 3 },
     tag: 'DLSS 5',
   },
@@ -182,8 +194,10 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Lower for deeper blacks. Raise if dark areas lose detail.',
   },
   hdr_brightness: { label: 'Picture brightness', description: 'Overall picture brightness in HDR.' },
-  perfOverlay: { label: 'Performance overlay' },
+  perf_overlay: { label: 'Performance overlay' },
   panel_scale: { label: 'Performance overlay size' },
+  menu_key: { label: 'Settings menu key' },
+  first_person_key: { label: 'First-person key' },
   panel_key: { label: 'Performance overlay key' },
   perf_alerts: { label: 'Performance alerts' },
   hidePipelineBanner: {
@@ -259,9 +273,13 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Plays on foot and in vehicles from first person. F7 switches views in game.',
   },
   first_person_fov: { label: 'First-person field of view' },
+  steadierSound: {
+    label: 'Steadier sound',
+    description: 'Decodes sound up to 150 ms ahead and uses Windows audio scheduling to reduce crackling. Custom settings take priority.',
+  },
   weatherFix: {
     label: 'Dynamic weather fix',
-    description: 'Turn on if the weather stops changing.',
+    description: 'Try this if the weather stops changing. Turn it off for the hurricane mission or the mission may stop progressing.',
     tag: 'Beta',
   },
   rain_fix: {
@@ -343,6 +361,10 @@ export const settingCopy: Record<string, SettingCopy> = {
   gpuCrashDiagnostics: {
     label: 'GPU crash diagnostics',
     description: 'Records extra detail for crash reports. Slightly lowers the frame rate.',
+  },
+  gpuCrashAuto: {
+    label: 'Crash details after a graphics failure',
+    description: 'After a graphics failure, the next runs record light crash details. This stops after three clean runs.',
   },
   cardBudget: { label: 'VRAM limit', description: 'VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.' },
   streamBudget: {

@@ -157,6 +157,7 @@ pub(crate) fn accept(base: &Path, import: bool) -> Result<Config> {
     } else {
         initial(base)
     };
+    c.migrate_overlay();
     c.migrate_profiles();
     c.save(base)?;
     Ok(c)

@@ -406,6 +406,18 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 
 /// The clamp compiled from `source`.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let root = root_signature(device)?;
+    let pso = make_pass(device, source, &root)?;
+    Ok(Clamp { root, pso })
+}
+
+/// A compute pipeline over arguments from `source`, with `root`: made by any `D3DCompile`, so
+/// `source` keeps to what [`SOURCE`] does.
+pub(crate) fn make_pass(
+    device: &ID3D12Device,
+    source: &str,
+    root: &ID3D12RootSignature,
+) -> windows::core::Result<ID3D12PipelineState> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -433,25 +445,23 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
                     errors.GetBufferSize(),
                 )
             };
-            tracing::warn!("argument clamp: its shader did not compile: {}", String::from_utf8_lossy(text));
+            tracing::warn!("argument pass: its shader did not compile: {}", String::from_utf8_lossy(text));
         }
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    let root = root_signature(device)?;
     // SAFETY: the blob's own bytes.
     unsafe {
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
             CS: D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
             },
             ..Default::default()
-        })?;
-        Ok(Clamp { root, pso })
+        })
     }
 }
 
@@ -634,6 +644,7 @@ pub(crate) struct PipelineFlags {
     pub(crate) writes_buffers: bool,
     pub(crate) rr_view: bool,
     pub(crate) rr_hit_distance: bool,
+    pub(crate) rr_water_fallback: bool,
     pub(crate) rr_water: bool,
     pub(crate) split_flags: SplitFlags,
     layout: Option<TileList>,
@@ -658,6 +669,7 @@ impl PipelineFlags {
                 t.stores || t.replaced
             }),
             rr_view: stages.iter().any(|s| s.shader.hash == "71883e40620a567a"),
+            rr_water_fallback: hash == "441c0b3940ddfa2d",
             rr_hit_distance: stages.iter().any(|s| s.shader.hash == "63381c3250b287fa"),
             // The title's water ray prepass, without and with screen-space hits.
             rr_water: matches!(hash, "049459e0c78e0d50" | "11276d0c8bbe180a"),
@@ -1412,13 +1424,14 @@ mod tests {
         assert_eq!(empty.bound, None);
         assert!(!empty.water_resolve && !empty.guarded && !empty.writes_buffers && !empty.window_mask);
         for hash in OVER.iter().copied().chain(BOUNDED.iter().map(|s| s.0)).chain(GUARDED.iter().copied())
-            .chain(["9a33a94e28209a2f", "9A33A94E28209A2F", "63381c3250b287fa", "049459e0c78e0d50", "11276d0c8bbe180a", "unknown"])
+            .chain(["441c0b3940ddfa2d", "9a33a94e28209a2f", "9A33A94E28209A2F", "63381c3250b287fa", "049459e0c78e0d50", "11276d0c8bbe180a", "unknown"])
         {
             let flags = dispatch_flags(hash, None);
             assert_eq!(flags.bound, bounded(hash), "{hash}");
             assert_eq!(flags.guarded, guarded(hash), "{hash}");
             assert_eq!(flags.split_flags, split_flags(hash), "{hash}");
             assert_eq!(flags.water_resolve, hash.eq_ignore_ascii_case("9a33a94e28209a2f"));
+            assert_eq!(flags.rr_water_fallback, hash == "441c0b3940ddfa2d");
             assert_eq!(flags.rr_view, hash == "71883e40620a567a");
             assert_eq!(flags.rr_hit_distance, hash == "63381c3250b287fa");
             assert_eq!(flags.rr_water, ["049459e0c78e0d50", "11276d0c8bbe180a"].contains(&hash));

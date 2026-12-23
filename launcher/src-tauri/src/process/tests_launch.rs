@@ -385,7 +385,7 @@ fn balanced_respects_xess_and_tolerates_missing_play_only_files() {
     cfg.launch.mfg_unlocker = root.join("missing.dll");
     fs::create_dir(root.join("streamline")).unwrap();
     fs::write(root.join("streamline/sl.interposer.dll"), b"marker").unwrap();
-    // A stale path must not block Play while the unlocker is only kept ready.
+    // A stale path must not block Play when the unlocker is unused.
     for (generator, multiplier) in [("default", "off"), ("fsr", "2x")] {
         set_frame_generation(&cfg, generator, multiplier);
         let child = prepare_command(&cfg, root, Kind::Play).unwrap();
@@ -613,10 +613,9 @@ fn int8_frame_generation_is_independent_of_the_unlocker_toggle() {
     assert!(!root.join(MFG_UI_INI).exists());
 }
 
-/// F10 can turn frame generation on, and pick DLSS, while the game runs. Both
-/// launch kinds must agree, since the plugins are part of the cache identity.
+/// Both launch kinds must agree on the saved selection.
 #[test]
-fn play_and_preparation_keep_dlss_frame_generation_ready_while_it_is_off() {
+fn play_and_preparation_load_the_unlocker_only_for_active_dlss() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut cfg = shader_config(root);
@@ -638,10 +637,10 @@ fn play_and_preparation_keep_dlss_frame_generation_ready_while_it_is_off() {
     ];
     let unlocker = root.join("mfg").join("MFGUnlocker.dll");
     for (neural, generator, mult, ready) in [
-        ("off", "default", "off", true),
-        ("off", "dlss", "off", true),
-        ("off", "fsr", "2x", true),
-        // Auto would pick DLSS and pause openNR, so nothing is loaded ahead.
+        ("off", "default", "off", false),
+        ("off", "dlss", "off", false),
+        ("off", "fsr", "2x", false),
+        ("off", "default", "2x", true),
         ("on", "default", "off", false),
         ("on", "fsr", "2x", false),
         // The player saved DLSS frame generation and was warned about openNR.
@@ -731,7 +730,14 @@ fn an_inherited_xess_rate_keeps_every_dlss_hook_out() {
                 if xess.is_some() {
                     assert_eq!(runtime, DlssFg::NoPlugin, "{label} {arch} {int8}");
                 } else if arch != "ada" {
-                    assert_ne!(runtime, DlssFg::NoPlugin, "{label} {arch} {int8}");
+                    let expected = if int8 != "off" {
+                        DlssFg::Int8
+                    } else if choice.starts_dlss() {
+                        DlssFg::Unlocker
+                    } else {
+                        DlssFg::NoPlugin
+                    };
+                    assert_eq!(runtime, expected, "{label} {arch} {int8}");
                 }
             }
         }
@@ -799,8 +805,8 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
         ("ada", "4x", true),
         ("ampere", "2x", true),
         ("turing", "4x", true),
-        ("ampere", "off", true),
-        ("turing", "default", true),
+        ("ampere", "off", false),
+        ("turing", "default", false),
         ("ada", "off", false),
         ("blackwell", "off", false),
         ("unknown", "2x", false),
@@ -813,10 +819,7 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
     }
     assert_eq!(resolve(&launch, false, Some("ampere"), "dlss", "2x"), None);
     assert_eq!(resolve(&launch, true, None, "dlss", "2x"), None);
-    assert_eq!(
-        resolve(&launch, true, Some("ampere"), "fsr", "2x"),
-        Some(mfg.clone())
-    );
+    assert_eq!(resolve(&launch, true, Some("ampere"), "fsr", "2x"), None);
     assert_eq!(resolve(&launch, true, Some("ampere"), "xess", "2x"), None);
     assert_eq!(resolve(&launch, true, Some("ada"), "fsr", "4x"), None);
 
@@ -833,7 +836,13 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
 }
 
 /// These overrides pass through unless the user explicitly selects a mode.
-const OPTIONAL_OVERRIDES: &[&str] = &["LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
+const OPTIONAL_OVERRIDES: &[&str] = &[
+    "LARP_AUDIO_BUFFER_MS",
+    "LARP_AUDIO_MMCSS",
+    "LARP_D3D12_DRED",
+    "LARP_DUALSENSE",
+    "LARP_DS_SDL",
+];
 
 /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
 /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.

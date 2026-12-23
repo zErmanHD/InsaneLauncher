@@ -115,6 +115,9 @@ pub enum Target {
     /// Whether reflections are traced on the full grid at every quality level, as the
     /// title's Ultra does (`apps/larp`, `gi_ultra`): 0 the level's own, 1 the full grid.
     FullReflections,
+    /// Whether the title hands its reflections on unfiltered for Ray Reconstruction to clean
+    /// (`larp_gpu::rrraw`): 0 off, 1 on.
+    RawReflections,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
@@ -146,13 +149,14 @@ pub enum Target {
     /// Performance overlay size relative to the monitor's text scale.
     PanelScale,
     /// Host virtual key for cycling the performance overlay. Zero disables it.
-    PanelKey,
+    PanelKey(&'static str),
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
     /// When the performance advisor shows alerts or its limiter bar
     /// (`larp_gpu::overlay::advisor::Mode`): 0 off, 1 auto (problems only,
     /// default), 2 always.
     PerfAlerts,
+    PerfOverlay,
     /// How strong one of the pad's sticks is (`larp_hle` `gameinput::sticks`).
     StickSensitivity(Stick),
     /// How one of the pad's sticks answers small moves: 0 linear, 1 quadratic.
@@ -204,6 +208,7 @@ impl Target {
             Target::TextureSharpness => Some("sharp"),
             Target::AnisotropicFiltering => Some("on"),
             Target::FullReflections => Some("off"),
+            Target::RawReflections => Some("off"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
@@ -211,8 +216,9 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
-            Target::PanelKey => Some("f9"),
+            Target::PanelKey(default) => Some(default),
             Target::PerfAlerts => Some("auto"),
+            Target::PerfOverlay => Some("off"),
             Target::ColorFilter => Some("0%"),
             Target::StickCurve(_) => Some("linear"),
             Target::DrawScale
@@ -260,6 +266,7 @@ impl Target {
             | Target::TextureSharpness
             | Target::AnisotropicFiltering
             | Target::FullReflections
+            | Target::RawReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -271,8 +278,9 @@ impl Target {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::RainFix
-            | Target::PanelKey
+            | Target::PanelKey(_)
             | Target::PerfAlerts
+            | Target::PerfOverlay
             | Target::StickSensitivity(_)
             | Target::StickCurve(_) => false,
         }
@@ -471,7 +479,7 @@ impl Setting {
     /// Shared by settings.ini readers in the launcher and runtime. Aliases
     /// resolve only to declared choices, never an arbitrary virtual key.
     pub fn choice_index(&self, value: &str) -> Option<usize> {
-        let value = if self.target == Target::PanelKey {
+        let value = if matches!(self.target, Target::PanelKey(_)) {
             match value.to_ascii_lowercase().as_str() {
                 "none" | "disabled" => "off",
                 "ins" => "insert",
@@ -548,7 +556,7 @@ const DRAW_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
-// Virtual keys in menu order. F10 belongs to the settings menu.
+// The overlay takes precedence over F5 through F8. Reserve F10 for menu recovery.
 const PANEL_KEYS: &[Choice] = &[
     c("f1", 0x70 as f64),
     c("f2", 0x71 as f64),
@@ -883,6 +891,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_RAYREGEN"),
     },
     Setting {
+        key: "raw_reflections",
+        page: Page::Picture,
+        label: "Raw reflections",
+        about: "Sharper, fuller reflections: the title hands them on unfiltered and Ray Reconstruction cleans them. Costs GPU time. Needs DLSS with ray_reconstruction on at the start; both stay on while they run.",
+        target: Target::RawReflections,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("the title is patched for it at the start"),
+        env: Some("LARP_RR_RAW"),
+    },
+    Setting {
         key: "neural_rendering",
         page: Page::Picture,
         label: "Neural Rendering (DLSS 5)",
@@ -1175,7 +1193,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
-        about: "Switches to the character's view on foot and while driving. F7 also toggles it. Game build 1.0.2.1 only.",
+        about: "Switches to the character's view on foot and while driving. Game build 1.0.2.1 only.",
         target: Target::FirstPerson,
         choices: SWITCH,
         when: When::Now,
@@ -1385,6 +1403,36 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "menu_key",
+        page: Page::Picture,
+        label: "Settings menu key",
+        about: "Open or close settings. Reset to restore F10.",
+        target: Target::PanelKey("f10"),
+        choices: &[PANEL_KEYS[0], PANEL_KEYS[1], PANEL_KEYS[2], PANEL_KEYS[3], c("f10", 121.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "first_person_key",
+        page: Page::Picture,
+        label: "First-person key",
+        about: "Choose Off to free F7 for another action.",
+        target: Target::PanelKey("f7"),
+        choices: &[c("f7", 118.0), c("off", 0.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "perf_overlay",
+        page: Page::Picture,
+        label: "Performance overlay",
+        about: "Show a compact frame rate display or detailed performance statistics.",
+        target: Target::PerfOverlay,
+        choices: &[c("off", 0.0), c("simple", 1.0), c("full", 2.0)],
+        when: When::Now,
+        env: Some("LARP_PERF_OVERLAY"),
+    },
+    Setting {
         key: "panel_scale",
         page: Page::Picture,
         label: "Performance overlay size",
@@ -1399,7 +1447,7 @@ pub const SETTINGS: &[Setting] = &[
         page: Page::Picture,
         label: "Performance overlay key",
         about: "Cycle the performance overlay between Off, Simple and Full. Choose Off to disable the shortcut.",
-        target: Target::PanelKey,
+        target: Target::PanelKey("f9"),
         choices: PANEL_KEYS,
         when: When::Now,
         env: Some("LARP_PANEL_KEY"),

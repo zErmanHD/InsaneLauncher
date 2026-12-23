@@ -54,6 +54,8 @@ pub(super) fn apply(def: &Setting, value: Option<f64>) {
     });
     let percent = (value * 100.0).round() as u32;
     match def.key {
+        "menu_key" => crate::modules::gameinput::set_menu_key(value as u8),
+        "first_person_key" => crate::modules::gameinput::set_first_person_key(value as u8),
         "panel_key" => crate::modules::gameinput::set_perf_key(value as u8),
         "panel_position" => overlay::ask_panel_position(PanelPosition::from_index(value as u32)),
         "overlay_opacity" => overlay::ask_overlay_opacity(percent),

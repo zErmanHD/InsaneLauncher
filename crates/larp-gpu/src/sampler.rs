@@ -188,6 +188,30 @@ fn upscaler_bias() -> UpscalerBias {
     })
 }
 
+/// Whether the title's `manual_mip_bias` was other than 0 at the start.
+static MANUAL_BIAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says what the title's `manual_mip_bias` is at the start of the run (`None`:
+/// its default, 0). Given by `larp_hle::settings` like
+/// [`ask_texture_sharpness`]. A change in the menu while the title runs is not
+/// told: programs are chosen once.
+pub fn ask_manual_mip_bias(bias: Option<f64>) {
+    MANUAL_BIAS.store(bias.is_some_and(|b| b != 0.0), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the title's material samplers carry its upscaler bias whole: Sharp,
+/// with no level bias of the player's own (`manual_mip_bias`, a number in
+/// `LARP_MIP_BIAS`). A bundled replacement that takes that bias back for some of
+/// its reads is right only then (`crate::shader_replace`). Fixes the mode for
+/// the run, like a first sampler, but not the anisotropy.
+pub fn upscaler_bias_is_whole() -> bool {
+    whole(upscaler_bias(), MANUAL_BIAS.load(std::sync::atomic::Ordering::Relaxed), crate::mip_bias::by_hand())
+}
+
+fn whole(mode: UpscalerBias, manual: bool, offset: bool) -> bool {
+    mode == UpscalerBias::Sharp && !manual && !offset
+}
+
 /// What [`ask_aniso16`] was given last.
 static ASKED_ANISO16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -312,6 +336,15 @@ mod tests {
     use super::*;
 
     const MODES: [UpscalerBias; 3] = [UpscalerBias::Sharp, UpscalerBias::Soft, UpscalerBias::Off];
+
+    #[test]
+    fn upscaler_bias_is_whole_only_in_sharp_without_a_bias_by_hand() {
+        for mode in MODES {
+            for (manual, offset) in [(false, false), (true, false), (false, true), (true, true)] {
+                assert_eq!(whole(mode, manual, offset), mode == UpscalerBias::Sharp && !manual && !offset);
+            }
+        }
+    }
 
     /// Sharp takes both words before the shared host policy, off keeps the
     /// primary bias alone.

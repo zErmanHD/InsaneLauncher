@@ -5,15 +5,75 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+/// The steps `prep_send_ms` is made of. [`SendLaps`] charges all of its
+/// time to one of them, so they add up to it.
+#[derive(Clone, Copy)]
+pub(super) enum SendPart {
+    /// Tile mappings of reserved resources.
+    Tiles,
+    /// Streamed textures' mip handles.
+    Mips,
+    /// Textures of the title's events, and the slots that show them.
+    Textures,
+    /// Buffer objects used under an open write lock.
+    Objects,
+    /// Geometry pieces, with the slab clears and mappings they need.
+    Pieces,
+    /// Taken buffers and the fed heap.
+    Buffers,
+    /// Publishing the copy queue's work and its signal.
+    CopyQueue,
+    /// Copies in the card's memory brought up to date.
+    Card,
+    /// The uploads' signal and closing the submission's command lists.
+    Close,
+}
+
+const SEND_PARTS: usize = SendPart::Close as usize + 1;
+
+/// One submission's way through the steps of `prep_send_ms`.
+pub(super) struct SendLaps {
+    at: Instant,
+    parts: [Duration; SEND_PARTS],
+}
+
+impl SendLaps {
+    pub(super) fn new(at: Instant) -> Self {
+        Self {
+            at,
+            parts: [Duration::ZERO; SEND_PARTS],
+        }
+    }
+
+    /// Charges the time since the last mark to `part`.
+    pub(super) fn mark(&mut self, part: SendPart) {
+        self.mark_at(part, Instant::now());
+    }
+
+    /// The parts, with what is left up to `ready` charged to the closes.
+    pub(super) fn finish(mut self, ready: Instant) -> [Duration; SEND_PARTS] {
+        self.mark_at(SendPart::Close, ready);
+        self.parts
+    }
+
+    fn mark_at(&mut self, part: SendPart, now: Instant) {
+        self.parts[part as usize] += now - self.at;
+        self.at = now;
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Totals {
     phases: [AtomicU64; 5],
+    send_parts: [AtomicU64; SEND_PARTS],
     synchronous_us: AtomicU64,
     relay_us: [AtomicU64; 11],
 }
 
 pub(super) struct Sample {
     pub phases: [f64; 5],
+    /// By [`SendPart`].
+    pub send_parts: [f64; SEND_PARTS],
     pub synchronous_ms: f64,
     pub relay_ms: f64,
     pub largest_reason: &'static str,
@@ -48,6 +108,12 @@ impl Totals {
         self.add(1, (setup - start).saturating_sub(first));
         self.add(2, (refresh - setup).saturating_sub(total.saturating_sub(first)));
         self.add(3, ready - refresh);
+    }
+
+    pub(super) fn send_parts(&self, parts: [Duration; SEND_PARTS]) {
+        for (total, part) in self.send_parts.iter().zip(parts) {
+            total.fetch_add(part.as_nanos() as u64, Ordering::Relaxed);
+        }
     }
 
     // Time on the CPU from preparation through the asynchronous queue call.
@@ -85,6 +151,7 @@ impl Totals {
         };
         Sample {
             phases: self.phases.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6),
+            send_parts: self.send_parts.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6),
             synchronous_ms: self.synchronous_us.swap(0, Ordering::Relaxed) as f64 / 1e3,
             relay_ms: waits.iter().map(|&v| v as f64).sum::<f64>() / 1e3,
             largest_reason: reason,
@@ -129,5 +196,32 @@ mod tests {
         sample.preparation(start, setup, refresh, ready, false);
         sample.preparation(start, setup, refresh, ready, true);
         assert_eq!(sample.take().phases, [0., 17., 35., 8., 0.]);
+    }
+
+    #[test]
+    fn send_parts_add_up_to_prep_send_and_a_repeated_part_accumulates() {
+        let totals = Totals::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut laps = SendLaps::new(at(10));
+        for (part, ms) in [
+            (SendPart::Tiles, 11),
+            (SendPart::Mips, 13),
+            (SendPart::Textures, 16),
+            (SendPart::Objects, 20),
+            (SendPart::Pieces, 25),
+            (SendPart::Buffers, 31),
+            (SendPart::CopyQueue, 38),
+            (SendPart::Tiles, 46),
+            (SendPart::Card, 55),
+        ] {
+            laps.mark_at(part, at(ms));
+        }
+        totals.preparation(start, (start, Duration::ZERO), (at(10), Duration::ZERO), at(65), true);
+        totals.send_parts(laps.finish(at(65)));
+        let sample = totals.take();
+        assert_eq!(sample.send_parts, [9., 2., 3., 4., 5., 6., 7., 9., 10.]);
+        assert_eq!(sample.send_parts.iter().sum::<f64>(), sample.phases[3]);
+        assert_eq!(totals.take().send_parts, [0.; SEND_PARTS]);
     }
 }

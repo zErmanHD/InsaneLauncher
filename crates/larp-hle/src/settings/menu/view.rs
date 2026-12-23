@@ -91,12 +91,13 @@ fn hints(listening: bool) -> Vec<KeyHint> {
         keys: keys.iter().map(|k| (*k).into()).collect(),
         action: action.into(),
     };
+    let menu = crate::modules::gameinput::mnk::vk_name(crate::modules::gameinput::menu_key());
     if listening {
-        return vec![hint(&["Esc"], "Cancel"), hint(&["Delete"], "Clear"), hint(&["F10"], "Hide")];
+        return vec![hint(&["Esc"], "Cancel"), hint(&["Delete"], "Clear"), hint(&[&menu], "Hide")];
     }
     vec![
         hint(&["↑", "↓"], "Move"), hint(&["←", "→"], "Change"),
-        hint(&["Tab"], "Next tab"), hint(&["F10"], "Hide"),
+        hint(&["Tab"], "Next tab"), hint(&[&menu], "Hide"),
     ]
 }
 
@@ -128,7 +129,7 @@ fn setting(s: &State, item: Item) -> Setting {
             let control = if matches!(def.target, OptionTarget::OutputSize { .. }) {
                 let (w, h) = output();
                 Control::Fixed(if w == 0 { value(opt, current) } else { format!("{w}×{h}") })
-            } else if opt.env.is_some() {
+            } else if opt.env.is_some() || opt.held().is_some() {
                 Control::Fixed(shown_value(s, opt, current))
             } else {
                 let steps = Steps::option(s, opt);
@@ -149,6 +150,8 @@ fn setting(s: &State, item: Item) -> Setting {
                 Some(Tag { text, warn: true })
             } else if opt.env.is_some() && !def.at_launch() {
                 Some("Environment".into())
+            } else if opt.held().is_some() {
+                Some("Raw reflections".into())
             } else if waits_for_start(s, opt, saved) {
                 Some("Next start".into())
             } else {
@@ -208,6 +211,11 @@ fn info(s: &State, item: Item) -> Info {
                 let facts = framegen::facts(s, key);
                 return Info { notice: report.notice, facts, ..fixed_info(words.label, words.about, var) };
             }
+            if let Some(why) = opt.held() {
+                return Info {
+                    title: words.label.into(), about: words.about.into(), notice: Some(why.into()), ..Info::default()
+                };
+            }
             let applies = match opt.when(s.live) {
                 When::Now => "Now",
                 When::Reset => "Now, the picture resets once",
@@ -240,13 +248,17 @@ fn info(s: &State, item: Item) -> Info {
     Info { title: title.into(), notice: report.notice, about, facts, reset }
 }
 
-fn status(s: &State, item: Item) -> Option<Status> {
+pub(super) fn status(s: &State, item: Item) -> Option<Status> {
     let text = match item {
         Item::Control(Id::ExitGame) => String::new(),
         Item::Control(_) if s.menu.rebind.is_some() => "Press a key or Mouse1 to Mouse5.".into(),
         Item::Control(_) => controls::active().err()?.to_owned(),
         Item::Option(key) => {
             let opt = option(s, key)?;
+            // Whatever the next start will do: this run needs one.
+            if opt.def.target == OptionTarget::RawReflections && larp_gpu::rrraw::overdue() {
+                return Some(Status { text: larp_gpu::rrraw::status(), problem: true });
+            }
             if s.manager.is_none() && opt.def.target.in_block() && !opt.def.at_launch() {
                 return Some(Status {
                     text: "This game build cannot apply this setting.".into(),

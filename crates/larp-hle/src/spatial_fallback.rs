@@ -325,13 +325,26 @@ unsafe extern "system" fn hook_spatial_init(
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
     if ret & 0xFF != 0 {
         BACKOFF.lock().unwrap_or_else(PoisonError::into_inner).failed_at = None;
+        let init_us = started.elapsed().as_micros() as u64;
+        #[cfg(windows)]
+        let (endpoint, spatial_formats, mix_format) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: the title's endpoint is borrowed for this call.
+                unsafe { win_probe::describe_selected_endpoint(device) }
+            }))
+            .unwrap_or_default();
+        #[cfg(not(windows))]
+        let (endpoint, spatial_formats, mix_format) = (None::<String>, None::<u32>, None::<String>);
         // Said each time (the start, and each change of playback device): a
         // report of missing sounds otherwise cannot tell this path from the
         // fallback below (#3794).
         tracing::info!(
             headphones = logged_flag(headphones),
             device_changed = logged_flag(device_changed),
-            init_us = started.elapsed().as_micros() as u64,
+            init_us,
+            endpoint = endpoint.as_deref().unwrap_or("<unknown>"),
+            spatial_formats = ?spatial_formats,
+            mix_format = mix_format.as_deref().unwrap_or("<unknown>"),
             "audio: the title set up its spatial output on the selected endpoint (no fallback)"
         );
         return ret;
@@ -432,6 +445,51 @@ mod win_probe {
         fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
         pid: 0,
     };
+
+    /// # Safety
+    /// The caller supplies a live IMMDevice or null. The shared-mode mix
+    /// format describes Windows output, not the title's spatial stream.
+    pub(super) unsafe fn describe_selected_endpoint(
+        device: *mut c_void,
+    ) -> (Option<String>, Option<u32>, Option<String>) {
+        use windows::Win32::Media::Audio::IAudioClient;
+
+        // SAFETY: borrowed for this call only. GetMixFormat allocates one
+        // WAVEFORMATEX that we copy before releasing the COM allocation.
+        unsafe {
+            let Some(device) = IMMDevice::from_raw_borrowed(&device) else {
+                return Default::default();
+            };
+            let probe = probe_device(device);
+            let count = match probe.spatial {
+                SpatialStep::FormatsAvailable { format_count } => Some(format_count),
+                SpatialStep::EmptyFormats => Some(0),
+                _ => None,
+            };
+            let format = device
+                .Activate::<IAudioClient>(CLSCTX_ALL, None)
+                .and_then(|client| client.GetMixFormat())
+                .ok()
+                .filter(|p| !p.is_null())
+                .map(|p| {
+                    let f = *p;
+                    CoTaskMemFree(Some(p.cast()));
+                    mix_description(f.nChannels, f.nSamplesPerSec, f.wBitsPerSample)
+                });
+            (probe.friendly_name, count, format)
+        }
+    }
+
+    fn mix_description(channels: u16, rate: u32, bits: u16) -> String {
+        format!("{channels} ch, {rate} Hz, {bits} bit")
+    }
+
+    #[test]
+    fn selected_endpoint_diagnostics() {
+        // SAFETY: no live device is required for a null endpoint.
+        assert_eq!(unsafe { describe_selected_endpoint(std::ptr::null_mut()) }, (None, None, None));
+        assert_eq!(mix_description(8, 96_000, 32), "8 ch, 96000 Hz, 32 bit");
+    }
 
     struct DeviceProbe {
         id: Option<String>,

@@ -480,6 +480,46 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
 }
 
+/// What a dispatch of the title's reads besides its description, taken as the
+/// title makes the call, for one that is recorded later on another thread
+/// (`crate::list::defer_rr_evaluate`).
+#[derive(Clone, Copy)]
+pub(crate) struct TitleFrameInputs {
+    camera: Option<Camera>,
+    consumed: crate::framewarp::ConsumedInput,
+}
+
+thread_local! {
+    static TITLE_FRAME_INPUTS: std::cell::Cell<Option<TitleFrameInputs>> = const { std::cell::Cell::new(None) };
+}
+
+impl TitleFrameInputs {
+    pub(crate) fn capture() -> Self {
+        Self { camera: title_camera(), consumed: consumed_input() }
+    }
+
+    /// Runs `run` with these in place of what the title has now.
+    pub(crate) fn replay<T>(self, run: impl FnOnce() -> T) -> T {
+        let before = TITLE_FRAME_INPUTS.replace(Some(self));
+        let result = run();
+        TITLE_FRAME_INPUTS.set(before);
+        result
+    }
+}
+
+/// The title's camera, on the thread that records its upscaler dispatch: the source selects a
+/// viewport using TLS.
+pub(crate) fn title_camera() -> Option<Camera> {
+    match TITLE_FRAME_INPUTS.get() {
+        Some(inputs) => inputs.camera,
+        None => CAMERA_SOURCE.get().and_then(|read| read()),
+    }
+}
+
+fn consumed_input() -> crate::framewarp::ConsumedInput {
+    TITLE_FRAME_INPUTS.get().map_or_else(crate::framewarp::snapshot_consumed, |inputs| inputs.consumed)
+}
+
 /// Asks each generator whether it is there, and keeps the answers for
 /// [`offered`]: Streamline, set up when the host device was made, and AMD's
 /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:
@@ -613,6 +653,12 @@ struct Inputs {
 /// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
 const COPY_SLOTS: usize = 12;
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+
+pub(crate) fn input_counts() -> Option<[usize; 2]> {
+    let pool = COPIES.try_lock().ok()?;
+    let idle = pool.iter().filter(|pair| Arc::strong_count(pair) == 1).count();
+    Some([idle, pool.len() - idle])
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum CopySlot {
@@ -797,7 +843,9 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
         "frame generation: copies of the frame's depth and motion vectors made"
     );
     if let Some(index) = replace {
-        pool[index] = made.clone();
+        let old = std::mem::replace(&mut pool[index], made.clone());
+        drop(pool);
+        drop(old);
     } else {
         pool.push(made.clone());
     }
@@ -910,8 +958,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
-        consumed: crate::framewarp::snapshot_consumed(),
+        camera: title_camera(),
+        consumed: consumed_input(),
         serial,
         nr_epoch,
     };
@@ -931,7 +979,7 @@ pub(crate) fn missed_upscale(title_list: Option<This>) {
 }
 
 fn missed_upscale_for(epoch: u64, title_list: Option<This>) {
-    let warp = crate::framewarp::active().then(|| (None, crate::framewarp::snapshot_consumed()));
+    let warp = crate::framewarp::active().then(|| (None, consumed_input()));
     pending_input(epoch, title_list, None, warp);
 }
 
@@ -1172,7 +1220,7 @@ fn mul(a: &M4, b: &M4) -> M4 {
     out
 }
 
-fn single(m: &M4) -> [[f32; 4]; 4] {
+pub(crate) fn single(m: &M4) -> [[f32; 4]; 4] {
     m.map(|row| row.map(|v| v as f32))
 }
 
@@ -1198,6 +1246,10 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        Self::validated(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    pub(crate) fn validated(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1220,9 +1272,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
             return None;
         }
         let to_world = [
@@ -1241,7 +1293,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -1333,6 +1385,12 @@ fn next_signal(sent: u64) -> Option<u64> {
 
 fn retire_completed<T>(holds: &mut Vec<(u64, T)>, finished: Finished) {
     holds.retain(|(target, _)| *target > finished.0);
+}
+
+// An inactive presenter can still have tag lists in flight. Take the
+// whole pool after the last submission so the caller can drop it unlocked.
+fn take_stopped_lists<T>(finished: Finished, sent: u64, lists: &mut Vec<T>) -> Option<Vec<T>> {
+    (finished.0 >= sent).then(|| std::mem::take(lists))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1573,7 +1631,7 @@ impl Presenting {
         unsafe { self.fence.GetCompletedValue() }
     }
 
-    fn reap(&mut self) -> u64 {
+    fn reap(&mut self) -> Finished {
         let value = self.observe();
         let Some(done) = completion(value) else {
             crate::host::fail_hr(DXGI_ERROR_DEVICE_REMOVED, format_args!(
@@ -1590,7 +1648,7 @@ impl Presenting {
                 self.warp_field = None;
             }
         }
-        done.0
+        done
     }
 
     fn release_images(&mut self) {
@@ -1627,7 +1685,7 @@ impl Presenting {
         record: impl FnOnce(&ID3D12GraphicsCommandList),
         submit: impl FnOnce(&Cadence) -> bool,
     ) -> bool {
-        let finished = self.reap();
+        let finished = self.reap().0;
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -2007,7 +2065,7 @@ fn clean_idle_inputs() {
 
 /// Releases stopped FSR state only after its last submitted list finishes.
 fn drop_finished(presenting: &mut Option<Presenting>) {
-    if presenting.as_mut().is_some_and(|p| p.reap() >= p.sent) {
+    if presenting.as_mut().is_some_and(|p| p.reap().0 >= p.sent) {
         *presenting = None;
     }
 }
@@ -2132,12 +2190,17 @@ pub(crate) fn present(
         }
         drop_finished(&mut fsr);
     }
-    if next != Some(Generator::Dlss)
-        && let Some(side) = held(&SL_SIDE).as_mut()
-        && (!side.retiring.is_empty() || side.pictures.is_some() || side.stretched.is_some() || side.warp_field.is_some())
-        && side.reap() >= side.sent
-    {
-        side.release_images();
+    if next != Some(Generator::Dlss) {
+        let mut dlss = held(&SL_SIDE);
+        if let Some(side) = dlss.as_mut()
+            && (!side.lists.is_empty() || !side.retiring.is_empty() || side.pictures.is_some()
+                || side.stretched.is_some() || side.warp_field.is_some())
+            && let Some(lists) = take_stopped_lists(side.reap(), side.sent, &mut side.lists)
+        {
+            side.release_images();
+            drop(dlss);
+            drop(lists);
+        }
     }
     if next.is_none() {
         clean_idle_inputs();
@@ -3269,6 +3332,22 @@ mod tests {
     }
 
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+
+    #[test]
+    fn stopped_dlss_lists_wait_for_the_last_signal() {
+        use super::{completion, take_stopped_lists};
+        let mut lists = vec![Arc::new(1), Arc::new(2)];
+        let refs = [Arc::downgrade(&lists[0]), Arc::downgrade(&lists[1])];
+        for value in [0, 1, u64::MAX] {
+            assert!(completion(value).and_then(|done| take_stopped_lists(done, 2, &mut lists)).is_none());
+            assert_eq!(lists.len(), 2);
+        }
+        let detached = take_stopped_lists(completion(2).unwrap(), 2, &mut lists).unwrap();
+        assert!(lists.is_empty());
+        assert!(refs.iter().all(|r| r.upgrade().is_some()));
+        drop(detached);
+        assert!(refs.iter().all(|r| r.upgrade().is_none()));
+    }
 
     #[test]
     fn resize_requires_both_owners_before_any_commit() {

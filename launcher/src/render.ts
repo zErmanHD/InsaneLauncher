@@ -111,6 +111,8 @@ function formatTimestamp(): string {
 function compactGpuName(gpu: string | null | undefined): string {
   if (!gpu) return state.hardwarePending ? t('Detecting…') : t('No GPU reported')
   return gpu
+    // Linux lists each card by its DRM name. Keep it only when there is no model.
+    .replace(/\bcard\d+ (?!PCI )/g, '')
     .replace(/\bNVIDIA\s+GeForce\s+/i, '')
     .replace(/\bAMD\s+Radeon\s+/i, 'Radeon ')
     .replace(/\bIntel\(R\)\s+/i, 'Intel ')
@@ -138,6 +140,15 @@ function neuralRenderingGpu(gpu: string): boolean {
     || /^PRO (?:500|1000|2000|3000|4000|4500|5000(?: (?:48|72)GB)?|6000) Blackwell(?: Generation)?$/i.test(model)
 }
 
+function isAmdGpu(): boolean {
+  return vendor(state.hardware) === 'amd'
+}
+
+/** Only FSR 4's ML generator makes distinct 3x and 4x frames. Older cards repeat one. */
+function fsrMultiFrame(): boolean {
+  return isAmdGpu() && state.hardware?.arch === 'rdna4'
+}
+
 function isIntelGpu(): boolean {
   return vendor(state.hardware) === 'intel'
 }
@@ -147,7 +158,7 @@ function selectedRuntimes() {
     upscaler: settingValue('upscaler'), generator: settingValue('frame_generator'),
     generation: settingValue('frame_generation'), rr: settingValue('ray_reconstruction'),
     int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker,
-    customUnlocker: !!state.config.launch.mfgUnlocker, neuralRendering: settingValue('neural_rendering') === 'on',
+    customUnlocker: !!state.config.launch.mfgUnlocker,
     frameWarp: settingValue('frame_warp'),
   }, state.boot?.platform?.agility)
 }
@@ -155,7 +166,7 @@ function selectedRuntimes() {
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
   const xessNonIntel = gen === 'xess' && !isIntelGpu()
-  const fsrOnly2x = gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
+  const fsrOnly2x = !fsrMultiFrame() && (gen === 'fsr' || (!isNvidiaGpu() && gen === 'default'))
   if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
   const reason = fsrOnly2x
     ? 'FSR Frame Generation supports 2× only.'
@@ -193,9 +204,10 @@ function settingValue(key: string, source: 'effective' | 'saved' = 'effective'):
 function isTitleModified(key: string): boolean {
   if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) return false
   const saved = settingValue(key, 'saved')
-  // F10 writes the default's own name (sharp, on), and the first-person switch an explicit off.
+  // These switches save an explicit Off at their default position.
+  if (saved === 'off' && ['first_person', 'ray_reconstruction', 'raw_reflections', 'neural_rendering', 'frame_warp'].includes(key)) return false
   const same = segmentedTitleControls[key]?.find(option => option.value === 'default')?.matches
-  return saved !== 'default' && !same?.includes(saved) && !(key === 'first_person' && saved === 'off')
+  return saved !== 'default' && !same?.includes(saved)
 }
 
 function isLaunchModified(key: keyof LaunchOptions): boolean {
@@ -216,8 +228,7 @@ function selectedFrameGenProvider(multiplier = settingValue('frame_generation'),
 
 function selectedLaunchHook(multiplier = settingValue('frame_generation'), generator = settingValue('frame_generator')) {
   const int8 = state.config.launch.dlssInt8
-  return launchHook(isNvidiaGpu() ? state.hardware?.arch : undefined, !!int8 && int8 !== 'off', multiplier, generator,
-    settingValue('neural_rendering') === 'on')
+  return launchHook(isNvidiaGpu() ? state.hardware?.arch : undefined, !!int8 && int8 !== 'off', multiplier, generator)
 }
 
 function unlockerRelevant(): boolean {
@@ -235,7 +246,7 @@ function dlssFgStackState(multiplier = settingValue('frame_generation'), generat
   const unlock = hook === 'unlocker' && launch.useMfgUnlocker
   if (hook === 'int8') required.push('dlss-int8')
   if (unlock && !launch.mfgUnlocker) required.push('mfg')
-  // A hook that only stands by for F10 needs its packages too.
+  // The INT8 proxy may still be active for upscaling.
   const needed = provider !== 'none' || hook === 'int8' || unlock
   return {
     provider, streamlineReady: ok('streamline'), mfgReady: ok('mfg'),
@@ -303,6 +314,12 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
     return { disabled: true, offHint: t('SDL mode disables adaptive triggers and light bar. USB haptics still work.') }
   }
+  // The runtime paces with VSync whenever LARP_VSYNC is set, so the tearing
+  // flag never applies while it is on (#4933). Show that precedence instead
+  // of rewriting either saved choice.
+  if (key === 'allowTearing' && state.config.launch.vsync) {
+    return { disabled: true, offHint: t('No effect while VSync is on. Turn off VSync to use it.') }
+  }
   if (key === 'first_person_fov' && settingValue('first_person') !== 'on') {
     return { disabled: true, offHint: t('Turn on {0} first.', t('First-person view')) }
   }
@@ -314,7 +331,12 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'frame_warp' || key === 'frame_warp_reach') {
     // A saved conflict can be switched off, but its reach cannot be adjusted.
     const enabled = settingValue('frame_warp') === 'on'
-    if (key === 'frame_warp' && enabled) return { disabled: false }
+    if (key === 'frame_warp' && enabled) {
+      // The launcher labels the game's built-in upscaler (off) as TAAU.
+      return isNvidiaGpu() && up === 'off'
+        ? { disabled: false, offHint: t('Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.') }
+        : { disabled: false }
+    }
     if (!isNvidiaGpu()) return { disabled: true, offHint: t(friendlyDescriptions.frame_warp) }
     if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
     const dlssGen = gen === 'dlss' || gen === 'default' // Auto selects DLSS on NVIDIA.
@@ -323,16 +345,18 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
     if (key === 'frame_warp_reach' && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Reflex Frame Warp')) }
   }
-  const isNrChild = key.startsWith('neural_rendering_')
+  const isNrChild = key.startsWith('neural_') && key !== 'neural_rendering'
   if (key === 'neural_rendering' || isNrChild) {
     // A stale preference must always be switchable off. The runtime checks
     // the selected adapter, model signature and driver before collecting guides.
     const enabled = settingValue('neural_rendering') === 'on'
     if (key === 'neural_rendering' && enabled) return { disabled: false }
-    if (state.boot?.platform?.runnerChoices?.length !== 0) {
+    // Keep in step with amd_nr_supported in larp-gpu. Unlike openNR it also runs under Proton.
+    const radeon = isAmdGpu() && ['rdna3', 'rdna4'].includes(state.hardware?.arch ?? '')
+    if (!radeon && state.boot?.platform?.runnerChoices?.length !== 0) {
       return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
     }
-    if (state.hardware?.vendorId !== 0x10de || !neuralRenderingGpu(state.hardware.gpu ?? '')) {
+    if (!radeon && (state.hardware?.vendorId !== 0x10de || !neuralRenderingGpu(state.hardware.gpu ?? ''))) {
       return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
     }
     if (!['default', 'dlss', 'fsr', 'xess'].includes(up)) {
@@ -340,7 +364,14 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
     if (isNrChild && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
   }
-  if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
+  if (key === 'ray_regeneration' && settingValue(key) !== 'on' &&
+    (!isAmdGpu() || state.hardware?.arch !== 'rdna4' || up === 'off' || up === 'xess')) {
+    return { disabled: true, offHint: t(friendlyDescriptions.ray_regeneration) }
+  }
+  if (key === 'reflex' && !isNvidiaGpu() && !isAmdGpu()) {
+    return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
+  }
+  if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'raw_reflections', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
   }
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
@@ -348,10 +379,13 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   // INT8 can supply DLSS frame generation independently of the upscaler.
   if (key === 'dlssInt8' && frameGenProvider(state.hardware?.arch, true, fg, gen) === 'int8') return { disabled: false }
-  if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
+  if (['dlssPreset', 'ray_reconstruction', 'raw_reflections', 'dlssInt8'].includes(key)) {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
       return { disabled: true, offHint: t('Only when Upscaler is set to DLSS or Auto.') }
     }
+  }
+  if (key === 'raw_reflections' && settingValue('ray_reconstruction') !== 'on') {
+    return { disabled: true, offHint: t('Turn on {0} first.', t('Ray Reconstruction')) }
   }
   if (key === 'upscaler_sharpener') {
     if (up === 'off' || up === 'xess') {
@@ -579,7 +613,10 @@ function renderTitleSettingRow(def: Definition): string {
   const modified = isRes ? isLaunchModified('resolution') : isTitleModified(def.key)
   const dim = getFieldDimState(def.key)
   const id = 'setting-' + def.key
-  const desc = dim.disabled && dim.offHint ? dim.offHint
+  // An enabled row can carry a hint too, such as a saved preference that is paused.
+  const desc = dim.offHint ? dim.offHint
+    : def.key === 'first_person' && (settingValue('first_person_key') === 'off' || settingValue('panel_key') === 'f7')
+      ? 'Switches between first-person and third-person camera views.'
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
       ? 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
       : friendlyDescriptions[def.key] ?? (def.advanced ? '' : def.description)
@@ -837,7 +874,12 @@ function replaceContent(host: HTMLElement, html: string | DocumentFragment): voi
 // Opening links and removing files require an explicit click on their own row.
 // Pagefile and DXR changes are reviewed one by one in their own preview.
 function isBulkSetupFix(check: SetupCheck): boolean {
-  return Boolean(check.fix) && !['gpu', 'driver', 'shaders', 'pagefile', 'dxr'].includes(check.id)
+  return Boolean(check.fix) && !['gpu', 'driver', 'shaders', 'shader-folder', 'pagefile', 'dxr'].includes(check.id)
+}
+
+// Shader files from an older release in the folder chosen in Settings.
+function shaderFolderIssue(): SetupCheck | undefined {
+  return state.setupChecks.find(check => check.id === 'shader-folder' && check.status === 'bad')
 }
 
 function focusPath(key: string): void {
@@ -864,6 +906,8 @@ export {
   isBusyProcess,
   isFieldModified,
   isIntelGpu,
+  fsrMultiFrame,
+  isAmdGpu,
   isNvidiaGpu,
   isLaunchModified,
   isTitleModified,
@@ -884,6 +928,7 @@ export {
   runtimeNote,
   selectedFrameGenProvider,
   selectedRuntimes,
+  shaderFolderIssue,
   unlockerRelevant,
   settingValue,
   tx,

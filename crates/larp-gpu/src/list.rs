@@ -172,6 +172,19 @@ impl Drop for List {
     }
 }
 
+/// What an abandoned recording would have copied for Ray Reconstruction
+/// ([`crate::rr::hit`]) never came.
+fn discard_ray_distances(this: This) {
+    if !crate::rr::hit::enabled() {
+        return;
+    }
+    let ids: Vec<u64> = {
+        let recorded = locked_recording(this);
+        recorded.host.iter().chain(recorded.earlier.iter().map(|p| &p.host)).map(|h| h.id()).collect()
+    };
+    ids.into_iter().for_each(crate::rr::hit::discard_recording);
+}
+
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 struct Part {
@@ -2884,12 +2897,12 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        with_state(this, |list, s| s.dispatch(list, x, y, z, false, crate::rr::next_upscale()));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        with_state(this, |list, s| s.dispatch(list, x, y, z, threads, crate::rr::next_upscale()));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -3033,6 +3046,7 @@ fn execute_indirect_back(
     offset: u64,
     count: This,
     count_offset: u64,
+    rr_frame: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     let Some((stride, args)) = crate::signature::layout(signature) else {
@@ -3071,7 +3085,7 @@ fn execute_indirect_back(
         }
         if let Some(back) = back {
             with_back_state(back, |list, s| {
-                ran = records.is_some_and(|r| s.execute_indirect(list, spec, r));
+                ran = records.is_some_and(|r| s.execute_indirect(list, spec, r, rr_frame));
                 if kind != DISPATCH {
                     s.queried(list, ran);
                 }
@@ -3159,6 +3173,7 @@ extern "system" fn execute_indirect(
         offset,
         count,
         count_offset,
+        crate::rr::next_upscale(),
     );
 }
 
@@ -3576,11 +3591,18 @@ pub use thin::{
     background_phase_requested, enable_background_phase, enter_recording_task, set_stream_topology,
     update_dstorage_pressure,
 };
-pub(crate) use thin::{DetileQueued, WorkerSlot, inline_compile, pack_owner, unpack_owner};
+pub use thin::dstorage_backlog;
+pub(crate) use thin::{Called, DetileQueued, WorkerSlot, defer_rr_evaluate, inline_compile, is_front, pack_owner, rr_early, translating, unpack_owner};
 
 /// Configured Windows priority of the list translators, without starting them.
 pub fn translator_priority() -> i32 {
     thin::priority()
+}
+
+/// Storage requests not begun (counted to 16) and the age of the oldest in
+/// milliseconds, or `None` where the title's storage does not tell.
+pub(crate) fn storage_waiting() -> Option<(u64, u64)> {
+    thin::storage_waiting()
 }
 
 /// Whether list calls are written down and translated by threads of ours

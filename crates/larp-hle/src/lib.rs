@@ -12,6 +12,7 @@
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
 pub mod achievements;
+pub mod beer;
 pub mod firstperson;
 mod host;
 pub mod modules;

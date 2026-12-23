@@ -7,11 +7,12 @@ import ts from 'typescript'
 import * as controls from '../src/controls.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 import {
-  autoPadLayoutControl, dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls, sprintModeOptions,
+  autoPadLayoutControl, dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys,
+  percentageSlider, segmentedTitleControls, sprintModeOptions, titleSwitchOff,
 } from '../src/controls.ts'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import {
-  actionContexts, bindingChanged, bindingConflicts, bindingDefaults, bindingKeyId, defaultKeys, resetBinding,
+  actionContexts, bindingChanged, bindingConflicts, bindingDefaults, bindingKeyId, defaultKeys, resetBinding, shortcutConflict,
 } from '../src/pages/settings/bindings.ts'
 registerHooks({
   resolve(specifier, context, next) {
@@ -245,7 +246,7 @@ test('both DLSS 5 spellings find every neural rendering control in every languag
   const scale = { label: 'Neural Rendering resolution' }
   const keys = regular.map(m => m[1]).filter(key => key.startsWith('neural_rendering'))
   assert.equal(keys.length, 10)
-  assert.deepEqual(settingsSections(definitions).find(s => s.id === 'graphics').keys.slice(-10), keys)
+  assert.deepEqual(settingsSections(definitions).find(s => s.id === 'graphics').keys.slice(-16, -6), keys)
   try {
     for (const [language] of LAUNCHER_LANGUAGES) {
       if (language === 'auto') continue
@@ -333,7 +334,7 @@ test('#278 Horn, driving, aircraft, crouch and dive respect seat-specific overri
 function captureKey(keys, index, token) {
   let focused
   const state = {
-    bindingKeyId, boot: { singleKeyActions: singles }, bindingsState: { keys: { B: keys } },
+    shortcutConflict, values: {}, bindingKeyId, boot: { singleKeyActions: singles }, bindingsState: { keys: { B: keys } },
     capturingBind: { action: 'B', index },
     drawSettingsTabContent() {}, el: id => ({ focus() { focused = id } }), t: String, persistBindings() {},
   }
@@ -341,6 +342,15 @@ function captureKey(keys, index, token) {
   state.commitCapturedKey(token)
   return { keys: [...state.bindingsState.keys.B], focused }
 }
+
+test('shortcuts share aliases and release F7 when disabled', () => {
+  const values = { menu_key: 'f1', panel_key: 'f2', first_person_key: 'off' }
+  assert.equal(shortcutConflict(values, '0x70'), true)
+  assert.equal(shortcutConflict(values, 'F2', 'menu_key'), true)
+  assert.equal(shortcutConflict(values, 'F1', 'panel_key'), true)
+  assert.equal(shortcutConflict(values, 'F7'), false)
+  assert.equal(shortcutConflict({}, '0x76'), true)
+})
 
 test('adding a key already bound by virtual key code focuses the existing slot', () => {
   for (const [saved, captured] of [['0x70', 'F1'], ['PageUp', '0x21'], ['0x64', 'Num4'], ['0x0E', 'WheelUp'], ['0x10', 'Shift']]) {
@@ -413,6 +423,28 @@ test('Changed combines live edits, optional paths, bindings and raw settings wit
   state.config.rememberWindowState = false
   assert.deepEqual(changed(), ['bvh_quality', 'console', 'draw_scale', 'language', 'rememberWindowState', 'theme', 'uiScale'])
 })
+
+for (const key of ['ray_reconstruction', 'raw_reflections', 'neural_rendering', 'frame_warp']) {
+  test(`Graphics: switching ${key} back off clears the dot and Show changed count`, () => {
+    const { state, changed } = resetFixture()
+    state.values.motion_blur = 'off' // An explicit Off differs from Auto here.
+    const initial = changed()
+    assert.ok(initial.includes('motion_blur'))
+    assert.ok(!initial.includes(key))
+
+    state.values[key] = 'on'
+    assert.equal(state.isTitleModified(key), true)
+    assert.deepEqual(changed(), [...initial, key].sort())
+
+    state.pendingSettingWrites[key] = titleSwitchOff[key]
+    assert.equal(state.isTitleModified(key), false)
+    assert.deepEqual(changed(), initial)
+    state.values[key] = state.pendingSettingWrites[key]
+    delete state.pendingSettingWrites[key]
+    assert.deepEqual(changed(), initial)
+    assert.equal(state.values[key], 'off')
+  })
+}
 
 test('Graphics reset clears Pro detail with the tier and preserves Display edits', async () => {
   const { state, calls } = resetFixture()
@@ -493,17 +525,32 @@ test('resetting Controls saves mouse and keyboard preferences together and keeps
 test('the overlay shortcut stays editable when the launch overlay is off', () => {
   const { state } = resetFixture()
   state.renderFieldByKey = key => key
-  state.hdrSliderFields = []
-  state.config.launch.perfOverlay = false
+  Object.assign(state, { hdrSliderFields: [], isAmdGpu: () => false, radeonNeuralFields: controls.radeonNeuralFields, rtxNeuralFields: controls.rtxNeuralFields })
+  state.values.perf_overlay = 'off'
   const html = state.fields(['panel_scale', 'panel_key'])
   assert.match(html, /panel_key/)
   assert.doesNotMatch(html, /panel_scale/)
 })
 
+test('neural controls follow the card, and each name appears once', () => {
+  const { state } = resetFixture()
+  const keys = settingsSections(definitions).find(s => s.id === 'graphics').keys
+  Object.assign(state, { renderFieldByKey: key => key + ';', hdrSliderFields: [], unlockerRelevant: () => false, isNvidiaGpu: () => false, consoleField: {}, renderPresetRow: () => '', renderConsoleProfileControl: () => '', renderLaunchFieldRow: () => '',
+    radeonNeuralFields: controls.radeonNeuralFields, rtxNeuralFields: controls.rtxNeuralFields })
+  for (const amd of [true, false]) {
+    state.isAmdGpu = () => amd
+    const shown = state.fields(keys).replace(/<[^>]+>/g, '').split(';')
+    assert.ok(shown.includes('neural_rendering') && shown.includes('neural_rendering_scale'))
+    assert.equal(shown.includes('neural_detail'), amd)
+    assert.equal(shown.includes('ray_regeneration'), amd)
+    assert.equal(shown.includes('neural_rendering_detail'), !amd)
+  }
+})
+
 test('the F10 rain override is hidden at default, counted when set, and cleared by Game reset', async () => {
   const { state, changed } = resetFixture()
   state.renderFieldByKey = key => key
-  state.hdrSliderFields = []
+  Object.assign(state, { hdrSliderFields: [], isAmdGpu: () => false, radeonNeuralFields: controls.radeonNeuralFields, rtxNeuralFields: controls.rtxNeuralFields })
   state.settingsTab = 'game'
   state.confirmSection = async () => true
   assert.doesNotMatch(state.fields(['rain_fix'], true), /rain_fix/)
@@ -537,6 +584,9 @@ test('picker labels reflect controller events and TAA flags, and preset help des
   assert.deepEqual(segmentedTitleControls.taa.map(({ value, label }) => [value, label]),
     [['default', 'Auto'], ['0', 'Off'], ['1', 'On'], ['2', 'On (alternate)']])
   assert.match(settingCopy.preset.description, /upscaling.*frame generation.*texture quality.*draw distance.*crowd and traffic density.*LOD.*except frame generation shows Custom/i)
+  const weather = launchFields.find(f => f.key === 'weatherFix')
+  assert.equal(weather.description, settingCopy.weatherFix.description)
+  assert.match(weather.description, /turn it off for the hurricane mission.*stop progressing/i)
   assert.equal(settingCopy.rain_fix.label, 'Rain fix override (F10)')
   assert.match(settingCopy.sync_interval.description, /limit is off/)
   assert.match(settingCopy.sprintMode.description, /controller layout/)
@@ -698,6 +748,23 @@ test('setting announcements include just the label and value while the visible d
   assert.equal(inspector.scrollTop, 0)
 })
 
+test('the light crash details are offered only where the launcher can record them', () => {
+  const s = {
+    boot: {}, config: { launch: {} }, hdrSliderFields: [], settingValue: () => 'default',
+    unlockerRelevant: () => false, renderFieldByKey: key => `[${key}]`,
+    isAmdGpu: () => false, radeonNeuralFields: [], rtxNeuralFields: [],
+  }
+  runHandlers(s, 'fields')
+  const keys = ['gpuCrashDiagnostics', 'gpuCrashAuto']
+  for (const [platform, shown] of [[undefined, true], [{ profile: true }, true], [{ profile: false }, false]]) {
+    s.boot.platform = platform
+    for (const filtering of [false, true]) {
+      assert.equal(s.fields(keys, filtering).includes('[gpuCrashAuto]'), shown)
+      assert.ok(s.fields(keys, filtering).includes('[gpuCrashDiagnostics]'))
+    }
+  }
+})
+
 test('frame generation disclaimers render in the right inspector instead of inline in the left list', () => {
   const renderSrc = rust('../src/render.ts')
   const rowsSrc = rust('../src/pages/settings/rows.ts')
@@ -722,7 +789,7 @@ test('frame generation disclaimers render in the right inspector instead of inli
     },
     getFieldDimState: () => ({}),
     settingValue: key => values[key] ?? 'default',
-    isNvidiaGpu: () => true,
+    isNvidiaGpu: () => true, fsrMultiFrame: () => false,
     isIntelGpu: () => false,
     selectedFrameGenProvider: () => 'none',
     t: String, esc: String, tx: String,
@@ -752,6 +819,11 @@ test('frame generation disclaimers render in the right inspector instead of inli
   s.selectedFrameGenProvider = () => 'int8'
   s.showRow(makeRow())
   assert.match(info.innerHTML, /INT8 note\./)
+  values.frame_generation = 'off'
+  s.selectedFrameGenProvider = (rate, gen) => rate === '2x' && gen === 'dlss' ? 'unlocker' : 'none'
+  assert.match(s.frameGeneratorNotes('frame_generation').info.join(' '), /game restart/)
+  s.selectedFrameGenProvider = () => 'native'
+  assert.deepEqual([...s.frameGeneratorNotes('frame_generation').info], [])
 })
 
 test('renderInspectorNotes shows frame generation warnings and runtime callouts on the right panel', () => {

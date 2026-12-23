@@ -165,6 +165,28 @@ pub fn translator_lock(text: &str) -> Result<String, String> {
     Ok(records)
 }
 
+// rr-raw:begin
+/// The raw reflection siblings (`emit/by_hash/rr_raw.rs`) change five programs, and those only
+/// inside their own scope, which has a key tag of its own. Their files and the marked blocks that
+/// call them stay out of the digest, so every stock program keeps its key and its saved shader.
+pub fn stock_source(name: &str, content: &[u8]) -> Option<Vec<u8>> {
+    if name.ends_with("/rr_raw.rs") {
+        return None;
+    }
+    let mut kept = Vec::with_capacity(content.len());
+    let mut inside = false;
+    for line in content.split_inclusive(|&b| b == b'\n') {
+        match line.trim_ascii() {
+            b"// rr-raw:begin" => inside = true,
+            b"// rr-raw:end" => inside = false,
+            _ if inside => {}
+            _ => kept.extend_from_slice(line),
+        }
+    }
+    Some(kept)
+}
+
+// rr-raw:end
 pub fn sources_digest(root: &Path) -> Result<[u8; 32], String> {
     fn walk(root: &Path, dir: &Path, names: &mut Vec<String>) -> Result<(), String> {
         for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
@@ -197,6 +219,12 @@ pub fn sources_digest(root: &Path) -> Result<[u8; 32], String> {
             .enumerate()
             .filter_map(|(i, &b)| (!(b == b'\r' && raw.get(i + 1) == Some(&b'\n'))).then_some(b))
             .collect();
+        // rr-raw:begin
+        match stock_source(&name, &content) {
+            Some(stock) => content = stock,
+            None => continue,
+        }
+        // rr-raw:end
         if name == LOCKFILE {
             content = translator_lock(std::str::from_utf8(&content).map_err(|e| e.to_string())?)?
                 .into_bytes();

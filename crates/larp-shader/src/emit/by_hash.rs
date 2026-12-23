@@ -31,6 +31,12 @@
 //! Containers that differ only around the code share either of the first two keys, so such a
 //! rule holds for each of them; a rule of the third kind is for the one container.
 
+// rr-raw:begin
+#[path = "by_hash/rr_raw.rs"]
+pub(super) mod raw_sites;
+pub use raw_sites::{RR_RAW, RrRaw, rr_raw};
+pub(super) use raw_sites::with_rr_raw;
+// rr-raw:end
 use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
 
@@ -575,6 +581,28 @@ pub(super) fn profile_file_digest() -> Option<[u8; 32]> {
     env_profiles().file_digest
 }
 
+/// On RDNA 2, sharing lane masks between blocks in the irradiance cache
+/// can make ShadeVerify reject too many probes and Shade take much longer
+/// at night. Keep just those masks local, preserving the other profile choices.
+pub(super) fn local_lane_masks() -> bool {
+    local_lane_masks_for(current_hash(), super::host_is_amd(), super::host_is_rdna2())
+}
+
+fn local_lane_masks_for(hash: u64, amd: bool, rdna2: bool) -> bool {
+    amd && rdna2 && matches!(hash, 0xa53a_7977_fe76_2268 | 0x5a51_983c_7d66_607b)
+}
+
+#[test]
+fn local_lane_masks_only_for_rdna2_irradiance_cache() {
+    for hash in [0xa53a_7977_fe76_2268, 0x5a51_983c_7d66_607b] {
+        assert!(local_lane_masks_for(hash, true, true));
+        assert!(!local_lane_masks_for(hash, true, false));
+        assert!(!local_lane_masks_for(hash, false, true));
+        assert!(!local_lane_masks_for(hash, false, false));
+        assert!(!local_lane_masks_for(hash ^ 1, true, true));
+    }
+}
+
 /// The resolved optimization profile for program hash `h`.
 /// Returns `OptProfile::Auto` for `h == 0` (synthetic modules outside `enter_hash`).
 pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
@@ -1090,6 +1118,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(prof.tag());
         any = true;
     }
+    // rr-raw:begin
+    any |= raw_sites::feed_rr_raw(h, &mut f);
+    // rr-raw:end
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 

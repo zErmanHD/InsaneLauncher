@@ -120,11 +120,15 @@ fn builtin_catalog() -> Vec<AchievementDef> {
         .collect()
 }
 
-fn load_store(path: &Path) -> StoreData {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return StoreData::default();
+/// A missing file is an empty store. An unreadable or damaged one is an error,
+/// so that the next unlock never replaces the player's progress with nothing.
+fn load_store(path: &Path) -> Result<StoreData> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StoreData::default()),
+        Err(e) => return Err(e).with_context(|| format!("Reading {}", path.display())),
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    serde_json::from_str(&raw).with_context(|| format!("Reading {}", path.display()))
 }
 
 fn save_json_atomic(path: &Path, json: &str) -> Result<()> {
@@ -175,7 +179,7 @@ pub fn list(data_dir: &Path) -> Result<AchievementsSummary> {
         .map(|d| (d.id.clone(), d))
         .collect();
 
-    let store = load_store(&store_path(data_dir));
+    let store = load_store(&store_path(data_dir))?;
     for (id, def) in &store.discovered {
         defs.entry(id.clone()).or_insert_with(|| def.clone());
     }
@@ -255,7 +259,7 @@ pub fn set_unlocked(data_dir: &Path, id: &str, unlocked: bool) -> Result<Achieve
         bail!("Achievement ID is required.");
     }
     let path = store_path(data_dir);
-    let mut store = load_store(&path);
+    let mut store = load_store(&path)?;
     if unlocked {
         let entry = store.entries.entry(id.to_owned()).or_default();
         if !entry.unlocked {
@@ -476,6 +480,19 @@ mod tests {
         let s3 = reset(tmp.path()).unwrap();
         assert_eq!(s3.unlocked, 0);
         assert!(!store_path(tmp.path()).exists());
+    }
+
+    #[test]
+    fn a_damaged_store_is_reported_and_never_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = store_path(tmp.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let damaged = r#"{"entries":{"2":{"unlocked":true"#;
+        fs::write(&path, damaged).unwrap();
+        assert!(list(tmp.path()).is_err());
+        assert!(set_unlocked(tmp.path(), "13", true).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
+        assert_eq!(reset(tmp.path()).unwrap().unlocked, 0);
     }
 
     #[test]

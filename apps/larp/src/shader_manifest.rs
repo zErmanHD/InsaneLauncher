@@ -84,6 +84,7 @@ pub(crate) fn check_profile(
         paths,
         CollectOptions {
             validate: true,
+            check_placement: false,
             validated_cache,
             jobs,
             promoted_only: true,
@@ -665,7 +666,7 @@ mod tests {
         assert!(single.rows.iter().all(|r| r.validation == digests::Validation::Off));
 
         let promoted = |jobs, reverse| {
-            let options = CollectOptions { validate: false, jobs, promoted_only: true, reverse, validated_cache: None };
+            let options = CollectOptions { validate: false, jobs, promoted_only: true, reverse, validated_cache: None, check_placement: false };
             digests::collect_with(std::slice::from_ref(&file), options).unwrap()
         };
         let forward = promoted(1, false);

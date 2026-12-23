@@ -1,5 +1,9 @@
 use super::*;
-use crate::save_import::{TITLE, story_slots};
+use crate::platform::fixed_drive;
+use crate::save_import::{TITLE, check_importable, plain_dir, shown_slots};
+use std::io::Read as _;
+
+const FORMER: &str = "Used before";
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -8,15 +12,117 @@ pub struct SaveSource {
     pub data_dir: PathBuf,
     pub label: String,
     pub chosen: bool,
-    /// Story save slots (`SARC*`).
+    /// Story save slots (`SARC*`) the game shows.
     pub slots: usize,
+    /// Slots of other profiles, which it does not show.
+    pub other_profiles: usize,
     /// Newest save, seconds since 1970.
     pub newest: u64,
+    /// The folder in use has no saves that an import would replace.
+    pub importable: bool,
+    /// False for a folder used before on a network or removable drive.
+    pub checked: bool,
 }
 
-pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
-    let candidates = crate::platform::save_candidates();
+/// `previous` are the data folders the launcher used before. Without them only
+/// `extra`, the folder the player picked, is looked at. `configs` are the
+/// folders launcher-config.json can live in, `launcher` that of the running
+/// launcher.
+pub fn find_saves(
+    current: &Path,
+    extra: Option<&Path>,
+    previous: Option<Vec<PathBuf>>,
+    configs: &[PathBuf],
+    launcher: Option<&Path>,
+) -> Vec<SaveSource> {
+    let Some(previous) = previous else {
+        return collect_sources(current, Vec::new(), extra);
+    };
+    let mut candidates: Vec<_> = previous
+        .into_iter()
+        .map(|dir| (dir, FORMER.to_owned()))
+        .collect();
+    // Nobody asked for these. A path in some file must not make the launcher
+    // contact another machine.
+    let found = own_candidates(configs, launcher)
+        .into_iter()
+        .map(|dir| (dir, "Another Insane folder".to_owned()))
+        .chain(crate::platform::save_candidates());
+    candidates.extend(found.filter(|(dir, _)| fixed_drive(dir)));
     collect_sources(current, candidates, extra)
+}
+
+/// The data folders other copies of the launcher used. A release unpacked
+/// into a new folder, or a switch between a portable and an installed
+/// configuration, starts with a data folder of its own.
+fn own_candidates(configs: &[PathBuf], launcher: Option<&Path>) -> Vec<PathBuf> {
+    let mut folders = configs.to_vec();
+    let cores = configs.iter().filter_map(|dir| remembered(dir, "larpExe"));
+    folders.extend(cores.filter_map(|core| core.parent().map(Path::to_owned)));
+    for near in launcher
+        .into_iter()
+        .flat_map(|dir| dir.ancestors().skip(1).take(2))
+    {
+        for release in releases(near) {
+            // Unpacking often adds a folder of the same name inside.
+            folders.extend(releases(&release));
+            folders.push(release);
+        }
+    }
+    folders.retain(|dir| fixed_drive(dir));
+    let mut found = Vec::new();
+    for folder in folders {
+        // The same places the launcher picks its first data folder from.
+        found.extend(remembered(&folder, "dataDir"));
+        found.extend(remembered(&folder, "gameDir").map(|dir| dir.join("data")));
+        found.push(folder.join("data"));
+    }
+    found
+}
+
+/// Folders in `dir` that are or were a release, by name or by what they hold.
+fn releases(dir: &Path) -> Vec<PathBuf> {
+    if !fixed_drive(dir) {
+        return Vec::new();
+    }
+    let folders = fs::read_dir(dir).into_iter().flatten().flatten();
+    // A folder with more than this is not where someone unpacks releases.
+    folders
+        .take(2000)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().to_ascii_lowercase(),
+                entry.path(),
+            )
+        })
+        .filter(|(name, dir)| {
+            name.contains("insane")
+                || name.contains("vodka")
+                || name.contains("larp")
+                || dir.join("launcher-config.json").is_file()
+                || dir.join("Insane.exe").is_file()
+                || dir.join("vodka.exe").is_file()
+        })
+        .map(|(_, dir)| dir)
+        .take(50)
+        .collect()
+}
+
+/// A path that the launcher configuration in `folder` names.
+fn remembered(folder: &Path, key: &str) -> Option<PathBuf> {
+    let file = folder.join("launcher-config.json");
+    // Not a link, a pipe or a device. A longer file does not parse.
+    if !fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let file = fs::File::open(file).ok()?;
+    file.take(1024 * 1024).read_to_end(&mut bytes).ok()?;
+    let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let config: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let path = PathBuf::from(config["paths"][key].as_str()?);
+    path.is_absolute().then_some(path)
 }
 
 fn chosen_data_dirs(folder: &Path) -> impl Iterator<Item = PathBuf> {
@@ -45,6 +151,7 @@ fn collect_sources(
     candidates: Vec<(PathBuf, String)>,
     extra: Option<&Path>,
 ) -> Vec<SaveSource> {
+    let importable = check_importable(current).is_ok() && current.ancestors().any(Path::exists);
     // Different data roots can share a title directory through a junction.
     let mut seen = std::collections::HashSet::new();
     let mut found: Vec<SaveSource> = Vec::new();
@@ -57,23 +164,36 @@ fn collect_sources(
         .into_iter()
         .map(|(dir, label)| (dir, label, false));
     for (dir, label, chosen) in chosen.chain(automatic) {
-        let Ok(saves) = crate::save_import::separate_source(&dir, current) else {
-            continue;
-        };
-        let Ok(identity) = same_file::Handle::from_path(&saves) else {
-            continue;
-        };
-        if !seen.insert(identity) {
+        // Always listed, so the way back is never lost. But a share that does
+        // not answer must not hold up the other folders.
+        let former = label == FORMER;
+        if former && found.iter().any(|source| source.data_dir == dir) {
             continue;
         }
-        let (slots, newest) = story_slots(&saves);
-        if slots > 0 {
+        let checked = !former || fixed_drive(&dir);
+        let (mut slots, mut newest, mut other_profiles) = (0, 0, 0);
+        if checked && (!former || plain_dir(&dir.join(TITLE).join("saves"))) {
+            let Ok(saves) = crate::save_import::separate_source(&dir, current) else {
+                continue;
+            };
+            let Ok(identity) = same_file::Handle::from_path(&saves) else {
+                continue;
+            };
+            if !seen.insert(identity) {
+                continue;
+            }
+            (slots, newest, other_profiles) = shown_slots(&saves);
+        }
+        if former || slots + other_profiles > 0 {
             found.push(SaveSource {
                 data_dir: dir,
                 label,
                 chosen,
                 slots,
+                other_profiles,
                 newest,
+                importable: importable && slots > 0,
+                checked,
             });
         }
     }
@@ -84,6 +204,7 @@ fn collect_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::save_import::story_slots;
 
     #[test]
     fn chosen_save_folders_resolve_to_the_data_root() {
@@ -92,7 +213,7 @@ mod tests {
         let title = data.join(TITLE);
         let saves = title.join("saves");
         let other = data.join("other");
-        let slot = saves.join("profile/game/SARC0001");
+        let slot = saves.join("0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0001");
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("save"), b"story").unwrap();
         fs::create_dir(&other).unwrap();
@@ -106,9 +227,128 @@ mod tests {
             assert!(found[0].chosen);
             assert!(find(&data, picked).is_empty());
         }
-        assert!(find(&other, &saves.join("profile")).is_empty());
+        assert!(find(&other, &saves.join("0009000000000001")).is_empty());
         fs::remove_file(slot.join("save")).unwrap();
         assert!(find(&other, &saves).is_empty());
+    }
+
+    #[test]
+    fn folders_of_other_launcher_copies_are_searched() {
+        let temp = tempfile::tempdir().unwrap();
+        let story = |data: &Path| {
+            let slot = data
+                .join(TITLE)
+                .join("saves/0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0001");
+            fs::create_dir_all(&slot).unwrap();
+            fs::write(slot.join("save"), b"story").unwrap();
+        };
+        let downloads = temp.path().join("downloads");
+        let launcher = downloads.join("vodka-new");
+        let current = launcher.join("data");
+        let nested = downloads.join("vodka-old/vodka/data");
+        let renamed = downloads.join("before/data");
+        let chosen = temp.path().join("chosen");
+        let unrelated = downloads.join("unrelated/data");
+        for data in [&nested, &renamed, &chosen, &unrelated] {
+            story(data);
+        }
+        fs::write(downloads.join("before/vodka.exe"), b"").unwrap();
+        let config = temp.path().join("config");
+        fs::create_dir(&config).unwrap();
+        let json = serde_json::json!({ "paths": { "dataDir": chosen, "gameDir": "relative" } });
+        fs::write(
+            config.join("launcher-config.json"),
+            format!("\u{feff}{json}"),
+        )
+        .unwrap();
+
+        let find = || {
+            let dirs = own_candidates(&[config.clone()], Some(&launcher));
+            let named = dirs.into_iter().map(|dir| (dir, String::new())).collect();
+            collect_sources(&current, named, None)
+        };
+        let found = find();
+        assert_eq!(found.len(), 3);
+        for data in [&nested, &renamed, &chosen] {
+            assert!(
+                found.iter().any(|source| source.data_dir == *data),
+                "{data:?}"
+            );
+        }
+        assert!(found.iter().all(|source| source.importable));
+        story(&current);
+        let found = find();
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().all(|source| !source.importable));
+    }
+
+    #[test]
+    fn a_folder_used_before_is_always_listed_and_other_profiles_are_named() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = |name: &str, slot: &str| {
+            let data = temp.path().join(name);
+            let slot = data.join(TITLE).join("saves").join(slot).join("SARC0001");
+            fs::create_dir_all(&slot).unwrap();
+            fs::write(slot.join("save"), b"story").unwrap();
+            data
+        };
+        let own = folder(
+            "own",
+            "0009000000000001/00000000-0000-0000-0000-00007952987a",
+        );
+        let foreign = folder(
+            "foreign",
+            "0009000000000002/00000000-0000-0000-0000-00007952987a",
+        );
+        let gone = temp.path().join("gone");
+        let share = PathBuf::from(if cfg!(windows) {
+            r"\\server\share\data"
+        } else {
+            "/media/stick/data"
+        });
+        let before = [&own, &gone, &share].map(|dir| (dir.clone(), FORMER.to_owned()));
+        let find = |current: &Path| {
+            let mut candidates = before.to_vec();
+            candidates.push((foreign.clone(), "other".into()));
+            candidates.push((temp.path().join("nothing"), "other".into()));
+            collect_sources(current, candidates, None)
+                .into_iter()
+                .map(|s| {
+                    (
+                        s.data_dir,
+                        s.slots,
+                        s.other_profiles,
+                        s.checked,
+                        s.importable,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut expected = vec![
+            (own.clone(), 1, 0, true, true),
+            (gone, 0, 0, true, false),
+            (share, 0, 0, false, false),
+            (foreign.clone(), 0, 1, true, false),
+        ];
+        assert_eq!(find(&temp.path().join("current")), expected);
+        // The drive of the folder in use is gone.
+        expected[0].4 = false;
+        assert_eq!(find(Path::new("")), expected);
+    }
+
+    #[test]
+    fn only_a_small_regular_configuration_is_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("launcher-config.json");
+        let mut text = serde_json::json!({ "paths": { "dataDir": temp.path() } }).to_string();
+        fs::write(&file, &text).unwrap();
+        assert_eq!(remembered(temp.path(), "dataDir").unwrap(), temp.path());
+        text.insert_str(1, &" ".repeat(1024 * 1024));
+        fs::write(&file, &text).unwrap();
+        assert!(remembered(temp.path(), "dataDir").is_none());
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(remembered(temp.path(), "dataDir").is_none());
     }
 
     #[test]
@@ -117,7 +357,9 @@ mod tests {
         let data = root.path().join("automatic");
         let current = root.path().join("current");
         for dir in [&data, &current] {
-            let slot = dir.join(TITLE).join("saves/profile/game/SARC0001");
+            let slot = dir
+                .join(TITLE)
+                .join("saves/0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0001");
             fs::create_dir_all(&slot).unwrap();
             fs::write(slot.join("save"), b"story").unwrap();
         }
@@ -134,7 +376,7 @@ mod tests {
         assert!(duplicate[0].chosen);
         assert_eq!(duplicate[0].label, "Chosen folder");
         for picked in [
-            saves.join("profile"),
+            saves.join("0009000000000001"),
             current.join(TITLE).join("saves"),
             root.path().join("missing"),
         ] {
@@ -150,7 +392,9 @@ mod tests {
     fn picker_and_import_reject_current_folder_with_different_casing() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
-        let slot = data.join(TITLE).join("saves/profile/game/SARC0001");
+        let slot = data
+            .join(TITLE)
+            .join("saves/0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0001");
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("save"), b"story").unwrap();
         let case = temp.path().join("DATA");
@@ -173,7 +417,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
         let alias = temp.path().join("alias");
-        let slot = data.join(TITLE).join("saves/profile/game/SARC0001");
+        let slot = data
+            .join(TITLE)
+            .join("saves/0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0001");
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("save"), b"story").unwrap();
         fs::create_dir(&alias).unwrap();
@@ -212,9 +458,15 @@ mod tests {
         let a = root.path().join("A");
         let b = root.path().join("B");
         let saves = a.join(TITLE).join("saves");
-        let slot = save_layout::container_dir(&saves.join("profile/title"), "SARC0001");
-        let other =
-            save_layout::container_dir(&b.join(TITLE).join("saves/profile/title"), "SARC0002");
+        let slot = save_layout::container_dir(
+            &saves.join("0009000000000001/00000000-0000-0000-0000-00007952987a"),
+            "SARC0001",
+        );
+        let other = save_layout::container_dir(
+            &b.join(TITLE)
+                .join("saves/0009000000000001/00000000-0000-0000-0000-00007952987a"),
+            "SARC0002",
+        );
         let write = |slot: &Path, version: &str, name: &str, blobs: &[&str], seconds: u64| {
             let path = slot.join(version);
             fs::create_dir_all(&path).unwrap();
@@ -285,7 +537,7 @@ mod tests {
             .join(TITLE)
             .join("saves")
             .join("0009000000000001")
-            .join("t");
+            .join("00000000-0000-0000-0000-00007952987a");
         let slot = save_layout::container_dir(&game, "SARC0001").join("v1");
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("0"), b"save").unwrap();

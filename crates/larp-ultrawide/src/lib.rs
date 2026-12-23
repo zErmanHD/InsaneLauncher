@@ -15,6 +15,7 @@ mod sys;
 mod tiles;
 mod window;
 
+pub use patches::enable_ui_plane;
 use std::path::PathBuf;
 
 use sys::{SetEnvironmentVariableW, wide};

@@ -43,13 +43,35 @@ fn amd_model(root: &Path, device: &Path, id: &str) -> Option<String> {
     })
 }
 
-/// Whether a card is discrete. NVIDIA never ships an integrated GPU. Intel's
-/// iGPU is always PCI device 00:02.0, so Arc cards elsewhere are discrete.
-/// AMD APUs cannot be told apart by PCI alone, so AMD counts as discrete:
-/// the worst case is no selection, never the wrong one. An Intel card with
-/// an unknown slot is treated the same way.
-fn is_discrete(vendor: u32, slot: &str) -> bool {
-    !(vendor == 0x8086 && slot.ends_with("00:02.0"))
+/// The Radeon generation. The launcher offers FSR multi-frame generation, Ray
+/// Regeneration and Neural Rendering by it. Device IDs as in larp-gpu's
+/// vendor.rs, so that both sides agree, then the marketing name.
+fn amd_arch(id: &str, model: Option<&str>) -> String {
+    match u32::from_str_radix(id, 16).unwrap_or_default() {
+        0x7550 | 0x7590 => "rdna4".into(),
+        0x744C | 0x747E | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F => "rdna3".into(),
+        _ => crate::hardware::architecture(model),
+    }
+}
+
+/// Only a positive northbridge voltage label identifies an AMD APU.
+/// Missing or unreadable hwmon data keeps the selection ambiguous.
+fn is_amd_apu(device: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(device.join("hwmon")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        fs::read_to_string(entry.path().join("in1_label"))
+            .is_ok_and(|label| label.trim().eq_ignore_ascii_case("vddnb"))
+    })
+}
+
+fn is_discrete(device: &Path, vendor: u32, slot: &str) -> bool {
+    match vendor {
+        0x8086 => !slot.ends_with("00:02.0"),
+        0x1002 => !is_amd_apu(device),
+        _ => true,
+    }
 }
 
 fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
@@ -136,11 +158,14 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
         inventory
             .buses
             .extend(bus::adapter(&device, vendor, model, vram, &name));
-        // Keep the additional model lookup local to Health. The shared GPU
-        // label also drives architecture-dependent launch settings.
-        let label = gpu.map_or_else(
+        let arch = if vendor == 0x1002 {
+            amd_arch(id, amd.as_deref())
+        } else {
+            crate::hardware::architecture(model)
+        };
+        let label = model.map_or_else(
             || format!("{name} PCI {pci}"),
-            |(label, _)| format!("{name} {label}"),
+            |model| format!("{name} {model}"),
         );
         cards.push((
             label,
@@ -149,7 +174,8 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
                 .to_owned(),
             Some(vendor),
             vram,
-            is_discrete(vendor, slot),
+            is_discrete(&device, vendor, slot),
+            arch,
         ));
     }
     inventory.count = cards.len();
@@ -161,8 +187,8 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
         (_, [one]) => Some(*one),
         _ => None,
     };
-    if let Some((name, _, vendor, vram, _)) = selected {
-        hardware.arch = crate::hardware::architecture(Some(name));
+    if let Some((_, _, vendor, vram, _, arch)) = selected {
+        hardware.arch = arch.clone();
         hardware.vendor_id = *vendor;
         hardware.vram_bytes = *vram;
     }
@@ -311,8 +337,8 @@ fn mixed_cards_keep_bus_reports_separate_and_guest_unselected() {
     fs::write(amd.join("resource"), "0x100000000 0x10fffffff 0x14220c\n").unwrap();
     let mut single = empty_hardware();
     assert!(describe(&mut single, root, "").bus_check().is_some());
-    assert_eq!(single.gpu.as_deref(), Some("card1 PCI 1002:73BF"));
-    assert_eq!(single.arch, "unknown");
+    assert_eq!(single.gpu.as_deref(), Some("card1 AMD Radeon RX 6800"));
+    assert_eq!(single.arch, "rdna2");
     fs::write(
         nv.join("uevent"),
         "PCI_ID=10DE:1234\nPCI_SLOT_NAME=0000:04:00.0\n",
@@ -397,5 +423,55 @@ fn selection_across_igpu_and_dgpu_combinations() {
         let mut hw = empty_hardware();
         describe(&mut hw, t.path(), "");
         assert_eq!(hw.vendor_id, want, "{cards:?}");
+    }
+}
+
+#[test]
+fn radeon_generation_comes_from_the_pci_id_even_without_a_name_table() {
+    for (id, want) in [("7550", "rdna4"), ("7590", "rdna4"), ("744C", "rdna3"), ("73BF", "unknown")] {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("sys/class/drm/card1/device");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("uevent"), format!("PCI_ID=1002:{id}\nPCI_SLOT_NAME=0000:03:00.0\n")).unwrap();
+        let mut hw = empty_hardware();
+        describe(&mut hw, t.path(), "");
+        assert_eq!(hw.arch, want, "{id}");
+        assert_eq!(hw.gpu.as_deref(), Some(format!("card1 PCI 1002:{id}").as_str()));
+    }
+}
+
+/// Reads the machine it runs on: `cargo test this_machine -- --ignored --nocapture`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "prints this machine's hardware"]
+fn this_machine() {
+    println!("{}", serde_json::to_string(&detect()).unwrap());
+}
+
+#[test]
+fn only_a_positive_apu_label_excludes_amd_from_discrete_selection() {
+    for vendor in [0x10de, 0x1002] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let drm = root.join("sys/class/drm");
+        let apu = drm.join("card0/device");
+        let card = drm.join("card1/device");
+        fs::create_dir_all(&apu).unwrap();
+        fs::create_dir_all(&card).unwrap();
+        fs::write(apu.join("uevent"), "PCI_ID=1002:164E\n").unwrap();
+        fs::write(card.join("uevent"), format!("PCI_ID={vendor:04X}:1234\n")).unwrap();
+        fs::write(card.join("mem_info_vram_total"), "8589934592").unwrap();
+        let mut hw = empty_hardware();
+        describe(&mut hw, root, "");
+        assert_eq!(hw.vendor_id, None);
+        let sensor = apu.join("hwmon/hwmon3");
+        fs::create_dir_all(&sensor).unwrap();
+        fs::write(sensor.join("in1_label"), "vddgfx\n").unwrap();
+        describe(&mut hw, root, "");
+        assert_eq!(hw.vendor_id, None);
+        fs::write(sensor.join("in1_label"), "vddnb\n").unwrap();
+        assert_eq!(describe(&mut hw, root, "").count, 2);
+        assert_eq!(hw.vendor_id, Some(vendor));
+        assert_eq!(hw.vram_bytes, Some(8589934592));
     }
 }

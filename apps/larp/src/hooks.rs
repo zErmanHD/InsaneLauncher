@@ -58,6 +58,7 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
 const WATCHDOG_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 mod watchdog_table;
+mod stream_speed;
 
 /// #1889: the worker at +0x27efac enters the title's recursive lock. Its
 /// contended path at +0xa7c3ee loops immediately when +0x6180 cannot retain
@@ -587,6 +588,7 @@ fn backbuffer_budget(
     // The first settings apply settles any pending resolution. Patch each
     // site once and only certify the actual output for Series S DLAA.
     larp_hle::settings::on_output(move |w, h| {
+        let valid_output = w != 0 && h != 0;
         let ((w, h), ui) = backbuffer_target((w, h), target, larp_ultrawide::settle);
         crate::evidence::startup_output(w, h);
         let ready = match early {
@@ -596,7 +598,25 @@ fn backbuffer_budget(
         if enlarged && ready {
             larp_hle::dlss::render_pools_ready(w, h);
         }
+        approved_ui_plane(
+            ui,
+            valid_output && ready && enlarged && early.is_none(),
+            larp_gpu::console::current(),
+            larp_ultrawide::enable_ui_plane,
+        )
     });
+}
+
+// Only a settled hosted target has a UI extent. The map stubs and the
+// title must agree on that extent before the title creates its buffers.
+fn approved_ui_plane(
+    ui: Option<(u32, u32)>,
+    budget_ready: bool,
+    console: larp_gpu::console::Console,
+    enable: impl FnOnce() -> bool,
+) -> Option<(u32, u32)> {
+    let size = ui?;
+    (budget_ready && console == larp_gpu::console::Console::SeriesX && enable()).then_some(size)
 }
 
 /// A listed environment size always takes precedence over the Ultrawide
@@ -1402,6 +1422,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
+    stream_speed::frame();
     original(token)
 }
 
@@ -2586,13 +2607,19 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
     let band = 3u32.saturating_sub(i as u32);
     // The player's texture detail, or the streaming pressure's thinning by
     // distance where that asks for more (`larp_hle::cardmem::band_drop`).
-    band.saturating_sub(larp_hle::cardmem::band_drop(band))
+    let chosen = band.saturating_sub(larp_hle::cardmem::band_drop(band));
+    if chosen < band && larp_hle::modules::dstorage::score::enabled() {
+        let manual = band.saturating_sub(larp_hle::cardmem::texture_drop());
+        larp_hle::modules::dstorage::score::dropped(manual.saturating_sub(chosen));
+    }
+    chosen
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
 /// `base` ([`stream_band`]), if it is a build we have it for: the texture
 /// detail of the menu then takes effect. Call before the title runs.
 pub fn stream_band_choice(blake3_hex: &str, base: usize) {
+    stream_speed::install(blake3_hex, base);
     const WITHOUT: &str = "the texture detail option does nothing";
     let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band) else {
         tracing::warn!("hook: none for this build (tex_stream_band_from_thresholds): {WITHOUT}");
@@ -2615,6 +2642,20 @@ static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
 static SETTINGS_UPDATE: AtomicUsize = AtomicUsize::new(0);
 /// `frame_settings_mgr_needs_update` as it was.
 static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
+
+static LOD_INIT: AtomicUsize = AtomicUsize::new(0);
+static WORLD_LOD: AtomicUsize = AtomicUsize::new(0);
+
+// Let the initializer finish its vector stores. Only the first lane is
+// owned by the object distance setting. The caller ignores the return.
+extern "system" fn lod_init() {
+    // SAFETY: the checked initializer takes no arguments.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(LOD_INIT.load(Ordering::Acquire)) };
+    original();
+    // SAFETY: the build table names the aligned float just initialized
+    // on this thread, before control returns to the world startup code.
+    unsafe { larp_hle::settings::lod_initialized(WORLD_LOD.load(Ordering::Acquire) as *mut f32) };
+}
 
 /// In place of `frame_settings_mgr_apply(manager, settings, flag)`: the
 /// layer's settings go into the block (`larp_hle::settings`), then the
@@ -2650,7 +2691,7 @@ extern "system" fn settings_updated(manager: usize) -> u64 {
 extern "system" fn settings_asked(manager: usize) -> u64 {
     // SAFETY: the title's settings manager, at the entry of its update's
     // condition.
-    unsafe { larp_hle::settings::asking(manager) };
+    unsafe { larp_hle::settings::asking(manager, WORLD_LOD.load(Ordering::Acquire) as *const f32) };
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
     original(manager)
@@ -3019,6 +3060,14 @@ pub fn settings(blake3_hex: &str, base: usize) {
             tracing::warn!("settings: frame_settings_mgr_apply at title+{:#x} not placed: {e}; the title's settings are not changed", f.rva);
             return;
         }
+    }
+    WORLD_LOD.store(base + m.world_lod, Ordering::Release);
+    let f = &m.lod_init;
+    // SAFETY: same hash-checked image, before any title code runs.
+    if let Err(e) = unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, lod_init as *const () as usize, &LOD_INIT)
+    } {
+        tracing::warn!("settings: world LOD initialization hook unavailable: {e}");
     }
     let f = &m.needs_update;
     // SAFETY: as above.
@@ -3846,6 +3895,19 @@ mod range_allocator_tests {
 mod backbuffer_budget_tests {
     use super::{backbuffer_budget_for, backbuffer_target, budget_now};
     use crate::mods::UltrawideTarget;
+
+    #[test]
+    fn a_scaled_ui_plane_requires_both_budgets_and_installed_map_hooks() {
+        use super::approved_ui_plane;
+        use larp_gpu::console::Console::{SeriesS, SeriesX};
+
+        let ui = Some((5160, 2160));
+        assert_eq!(approved_ui_plane(ui, true, SeriesX, || true), ui);
+        assert_eq!(approved_ui_plane(ui, true, SeriesX, || false), None);
+        assert_eq!(approved_ui_plane(ui, false, SeriesX, || panic!()), None);
+        assert_eq!(approved_ui_plane(None, true, SeriesX, || panic!()), None);
+        assert_eq!(approved_ui_plane(ui, true, SeriesS, || panic!()), None);
+    }
 
     #[test]
     fn only_listed_sizes_are_budgeted_before_the_title_runs() {

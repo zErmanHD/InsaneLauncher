@@ -66,7 +66,7 @@ pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
         profile: true,
         agility: true,
         shortcut: true,
-        required_checks: vec!["cpu", "gamefiles", "shaders"],
+        required_checks: vec!["cpu", "gamefiles", "shaders", "shader-folder"],
         actions: vec!["play", "shaders", "profile", "update", "benchmark"],
         runtime_dir: root.clone(),
         core: c.paths.larp_exe.clone(),

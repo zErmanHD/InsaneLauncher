@@ -50,6 +50,8 @@ impl ImageError {
 }
 
 struct Evidence<'a> {
+    // These interpreter offsets only identify a fault on the known image.
+    script_fault: Option<u64>,
     code: u32,
     module: Option<&'a str>,
     header: &'a str,
@@ -60,6 +62,11 @@ struct Evidence<'a> {
     archive: bool,
     watchdog: bool,
     rtss_dlss_fg: bool,
+    /// A long wait for the graphics card was under way at the fault.
+    card_wait: bool,
+    /// The log had one, but not its end.
+    card_waited: bool,
+    offset: Option<u64>,
 }
 
 struct Rule(
@@ -71,11 +78,14 @@ struct Rule(
 );
 use Confidence::{Likely, Unknown};
 
+const BACK_UP_SAVES: &str = "Back up your saves first.";
 const LOGS: &str = "Use System → Logs → Open Logs Folder to check the last error before the game closed.";
 const VERIFY: &str =
     "Check the selected game folder and verify the files against your original copy.";
 const UPDATE: &str = "Check for a VODKA update and try again.";
 const REPORT: &str = "If it happens again, copy diagnostics and include them in a bug report.";
+const DETAILS: &str = "The next runs record light crash details for a report. You can turn this off in Settings → Advanced.";
+const CARD_WAIT: &str = "At one point the game waited 20 seconds or longer for the graphics card.";
 const PROFILE: &str = "Try one session with the Series S profile.";
 const FRAME_GEN: &str = "Try disabling frame generation and Settings → Graphics → Frame generation → Unlock frame generation.";
 const SYSTEM: &str = "Review the PC checks in System.";
@@ -85,10 +95,9 @@ const RTSS_STEPS: &[&str] = &[
     "Close RTSS or set Application detection level to None for vodka.exe, then restart the game. MSI Afterburner can stay open without its overlay.",
     "If the game still crashes, try disabling Frame Generation.",
 ];
-
-pub(super) fn rtss_message() -> String {
-    format!("{RTSS_CAUSE}\n{}", RTSS_STEPS.join("\n"))
-}
+/// Where players of driver 621.47 crashed again and again (#911, #1176 and
+/// #4317, #4513, with frame generation). Another driver has other code there.
+const NVIDIA_SITES: [u64; 3] = [0x460b97, 0xfd8ab9, 0xb1722c];
 
 // Specific evidence precedes code-only fallbacks. One row per rule, first match wins.
 #[rustfmt::skip]
@@ -105,10 +114,15 @@ const RULES: &[Rule] = &[
     Rule("load-image", |e| e.image == Some(ImageError::Load), Likely, "Windows could not load the cached game image.", &[LOGS, VERIFY, UPDATE]),
     Rule("panic", |e| e.panic, Likely, "VODKA stopped on an internal error.", &[UPDATE]),
     Rule("archive", |e| e.archive, Likely, "The game repeatedly failed to read an archive.", &[VERIFY, "Check the storage drive for errors."]),
+    Rule("gpu-wait", |e| e.watchdog && e.card_wait, Likely, CARD_WAIT, &[SYSTEM, PROFILE]),
+    Rule("gpu-waited", |e| e.watchdog && e.card_waited, Likely, CARD_WAIT, &[SYSTEM, PROFILE]),
     Rule("watchdog", |e| e.watchdog, Likely, "The game may have timed out waiting for a frame or shader compilation.", &["Try Play again to reuse completed shaders.", "Close memory-intensive apps."]),
     Rule("rtss-dlss-fg", |e| e.rtss_dlss_fg, Likely, RTSS_CAUSE, RTSS_STEPS),
+    Rule("nvidia-driver", |e| e.module == Some("nvwgf2umx.dll") && e.offset.is_some_and(|at| NVIDIA_SITES.contains(&at)), Likely, "The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.", &["Turn off frame generation.", "Close overlays such as RTSS, MSI Afterburner and Discord.", "Try another NVIDIA driver version."]),
     Rule("amd-compiler", |e| e.code == ACCESS && e.module == Some("amdxc64.dll"), Likely, "The crash occurred in the AMD shader compiler.", &[UPDATE, PROFILE]),
     Rule("frame-gen", |e| e.code == ACCESS && matches!(e.module, Some("nvwgf2umx.dll" | "sl.interposer.dll" | "mfgunlocker.dll")), Likely, "The crash occurred in a graphics driver or frame generation component.", &[FRAME_GEN, SYSTEM]),
+    Rule("mission-call", |e| e.script_fault == Some(0x3de5cea), Likely, "The game crashed while running a mission script.", &[BACK_UP_SAVES, "If this happened during the catering delivery, an earlier save may help. Load a save from before the previous mission, replay that mission, save, then restart the game."]),
+    Rule("mission-read", |e| e.script_fault == Some(0x3de5030), Likely, "The game crashed while running a mission script.", &["Try the mission again.", BACK_UP_SAVES, "This crash seems more common on hard disks. One player got past it on an SSD. Try copying the game to an SSD and running it from there. Please include the crash log in your report.", LOGS]),
     Rule("access", |e| e.code == ACCESS, Unknown, "The game tried to access invalid memory. The cause is unknown.", &[LOGS, SYSTEM]),
     Rule("instruction", |e| e.code == 0xc000_001d, Unknown, "The processor encountered an invalid instruction.", &[SYSTEM, "Include your CPU model in the report."]),
     Rule("breakpoint", |e| e.code == 0x8000_0003, Unknown, "The game stopped at a breakpoint or a failed internal check.", &[LOGS, VERIFY]),
@@ -146,11 +160,18 @@ pub(super) fn classify(
     });
     let module = site.map(|(name, _)| name);
     let evidence = Evidence {
+        script_fault: match (fault, site) {
+            (ACCESS, Some(("larp-image-b99f876b74d4a77f.dll", offset))) => Some(offset),
+            _ => None,
+        },
         code: fault,
         rtss_dlss_fg: fault == ACCESS
             && matches!(super::last_unhandled(&lower), Some((ACCESS, _)))
             && stack.rtss_dlss_fg(),
+        card_wait: super::card_wait_at_fault(tail).is_some_and(|s| s >= 20),
+        card_waited: diagnostics.waited_on_card(),
         module,
+        offset: site.map(|(_, offset)| offset),
         header: lower_header.strip_prefix("larp: ").unwrap_or(&lower_header),
         import,
         startup,
@@ -189,6 +210,26 @@ pub(super) fn classify(
     }
 }
 
+impl Crash {
+    /// The cause and the steps that are its own, a line each, for the exit
+    /// notice and the launcher log.
+    pub(super) fn message(&self) -> String {
+        let steps = self.next_steps.iter().filter(|step| **step != REPORT);
+        std::iter::once(&self.likely_cause)
+            .chain(steps)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Says that the next runs record details (`gpu_details`), before the
+    /// request for a report that ends the steps.
+    pub(super) fn details_follow(&mut self) {
+        let last = self.next_steps.len().saturating_sub(1);
+        self.next_steps.insert(last, DETAILS);
+    }
+}
+
 /// The card for an exit code alone, for other modules' tests.
 #[cfg(test)]
 pub(crate) fn for_exit(code: u32) -> Crash {
@@ -222,6 +263,27 @@ mod tests {
             d.startup_error(Kind::Play, code, &tail),
             vendor,
         )
+    }
+
+    #[test]
+    fn mission_advice_requires_the_known_image_and_primary_access_violation() {
+        let call = "larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x3de5cea";
+        let read = "larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x3de5030 (read 0x2c)";
+        for code in [ACCESS, 0xc0000409] {
+            let delivery = card(code, &[call], None);
+            assert_eq!(delivery.id, "mission-call");
+            assert_eq!(delivery.next_steps[0], "Back up your saves first.");
+            assert!(delivery.next_steps[1].contains("previous mission"));
+            let load = card(code, &[read], None);
+            assert_eq!(load.id, "mission-read");
+            assert_eq!(&load.next_steps[..2], &["Try the mission again.", "Back up your saves first."]);
+            assert!(load.next_steps[2].contains("copying the game to an SSD"));
+            assert!(load.next_steps[2].contains("crash log"));
+            assert!(!load.next_steps.join(" ").contains("reinstall"));
+        }
+        assert_eq!(card(ACCESS, &[&call.replace("b99f", "b98f")], None).id, "access");
+        assert_eq!(card(ACCESS, &[&read.replace("5030", "5031")], None).id, "access");
+        assert_eq!(card(0x80000003, &[&call.replace("c0000005", "80000003")], None).id, "breakpoint");
     }
 
     #[test]
@@ -285,6 +347,15 @@ mod tests {
             assert_eq!(crash.faulting_module, None);
             assert!(!crash.next_steps.join(" ").contains("driver"));
         }
+    }
+
+    #[test]
+    fn details_for_the_next_runs_are_announced_before_the_report_step() {
+        let mut crash = card(0x887a_0005, &[], None);
+        let steps = crash.next_steps.len();
+        crash.details_follow();
+        assert_eq!(crash.next_steps.len(), steps + 1);
+        assert_eq!(crash.next_steps[steps - 1..], [DETAILS, REPORT]);
     }
 
     #[test]
@@ -402,6 +473,74 @@ mod tests {
     }
 
     #[test]
+    fn a_watchdog_after_a_long_card_wait_names_the_graphics_card() {
+        let av = "larp: unhandled exception 0xc0000005 at larp-image-abc.dll+0x23cf683";
+        let bp = "larp: unhandled exception 0x80000003 at larp-image-abc.dll+0x2215c35";
+        let trace = |said: &str| format!("2026-12-20T10:00:00.000000Z  WARN larp_gpu::host::cardwait: card wait {said}");
+        let waits = |wait: u32, s: u32| trace(&format!("{wait}: the relay not finished after {s} s; it waits for the graphics queue to reach 7"));
+        let ended = |wait: u32, ms: u32| trace(&format!(r#"ended what="the relay" wait={wait} ms={ms}"#));
+        let (early, stuck, second) = (waits(1, 5), waits(1, 20), waits(2, 20));
+        let (late, unsaid) = (ended(1, 27_100), ended(0, 1_200));
+        for (code, fault) in [(ACCESS, av), (0x8000_0003, bp)] {
+            for lines in [
+                vec![&*early, &*stuck, fault],
+                vec![&*stuck, &*unsaid, fault],
+                vec![&*stuck, &*second, &*late, fault],
+            ] {
+                assert_eq!(card(code, &lines, None).id, "gpu-waited", "{lines:?}");
+            }
+            // Only the fault's own report tells that a wait was under way.
+            for lines in [
+                vec![fault, "  card wait under way: 27 s", "  rax 0x0", "  #0 a.dll+0x1"],
+                vec![&*stuck, "[logging: dropped 3 events while output was slow]", fault, "  card wait under way: 20 s"],
+            ] {
+                assert_eq!(card(code, &lines, None).id, "gpu-wait", "{lines:?}");
+            }
+            // The card went on, however late, the wait was a short one so
+            // far, or the words are the title's or another module's.
+            let quoted = format!("title said: {stuck}");
+            let other = stuck.replace("cardwait", "other");
+            for lines in [
+                vec![fault],
+                vec![&*early, fault],
+                vec![&*stuck, &*late, fault],
+                // Its end was written only behind the fault.
+                vec![&*stuck, fault, "  rax 0x0", &*late],
+                vec![fault, &*stuck],
+                vec![fault, "  card wait under way: 12 s"],
+                vec![fault, "title said: card wait under way: 27 s"],
+                vec!["  card wait under way: 27 s", fault],
+                vec![&*quoted, fault],
+                vec![&*other, fault],
+            ] {
+                assert_eq!(card(code, &lines, None).id, "watchdog", "{lines:?}");
+            }
+        }
+        // Not the watchdog: the wait explains nothing.
+        assert_eq!(card(ACCESS, &[&stuck, "larp: unhandled exception 0xc0000005 at other.dll+0x1"], None).id, "access");
+    }
+
+    #[test]
+    fn known_nvidia_addresses_get_their_own_advice() {
+        for site in ["0x460b97", "0xb1722c", "0xfd8ab9"] {
+            let line = format!("larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+{site} (read 0x8: unmapped)");
+            let crash = card(ACCESS, &[&line], Some(0x10de));
+            assert_eq!(crash.id, "nvidia-driver", "{site}");
+            assert!(crash.likely_cause.contains("not known yet"));
+            let message = crash.message();
+            assert!(message.lines().eq([crash.likely_cause].into_iter().chain(crash.next_steps[..3].iter().copied())), "{message}");
+        }
+        for site in ["nvwgf2umx.dll+0x460be7", "nvwgf2umx.dll+0xb1724e"] {
+            assert_eq!(card(ACCESS, &[&format!("larp: unhandled exception 0xc0000005 at {site}")], None).id, "frame-gen");
+        }
+        let other = "larp: unhandled exception 0xc0000005 at other.dll+0x460b97";
+        assert_eq!(card(ACCESS, &[other], None).id, "access");
+        // The fail-fast that only Windows Error Reporting sees has no address
+        // in the log: nothing is claimed for it.
+        assert_eq!(card(FAST_FAIL, &[], Some(0x10de)).id, "unknown");
+    }
+
+    #[test]
     fn lone_fail_fast_and_handled_exceptions_name_nothing() {
         for lines in [
             &[][..],
@@ -482,5 +621,36 @@ mod tests {
         assert_eq!(unknown.exit_code, None);
         assert_eq!(unknown.confidence, Unknown);
         assert!(RULES.iter().all(|r| !r.4.is_empty()));
+    }
+
+    #[test]
+    fn the_crash_reporters_breakpoint_defers_to_the_fault_it_follows() {
+        const BREAKPOINT: u32 = 0x8000_0003;
+        let av = "larp: unhandled exception 0xc0000005 at VCRUNTIME140.dll+0x1cc66 \
+                  (read 0xf8: nothing mapped there)";
+        let reporter =
+            "larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x22106e0";
+        let log = format!(
+            "unix time 18, process 42\n{av}\n  #0  VCRUNTIME140.dll+0x1cc66\n\
+             unix time 19, process 42\n{reporter}\n"
+        );
+        let record = super::super::crash_record(&log, 42, 17).unwrap();
+        let code = Some(BREAKPOINT as i32);
+        let from_file = classify(code, &Diagnostics::default(), &record, &Default::default(), None, None);
+        for crash in [card(BREAKPOINT, &[av, reporter], None), from_file] {
+            assert_eq!(crash.id, "access");
+            assert_eq!(crash.exit_code, Some(BREAKPOINT));
+            assert_eq!(crash.exception_code, Some(0xc000_0005));
+            assert_eq!(crash.faulting_module.as_deref(), Some("vcruntime140.dll"));
+            assert_eq!(crash.faulting_offset, Some(0x1cc66));
+        }
+        // Alone, the breakpoint is still the fault.
+        let alone = card(BREAKPOINT, &[reporter], None);
+        assert_eq!((alone.id, alone.exception_code), ("breakpoint", None));
+        assert_eq!(alone.faulting_offset, Some(0x22106e0));
+        // An exit at a breakpoint nothing reported does not borrow the fault.
+        let unreported = card(BREAKPOINT, &[av], None);
+        assert_eq!((unreported.id, unreported.exception_code), ("breakpoint", None));
+        assert_eq!(unreported.faulting_module, None);
     }
 }

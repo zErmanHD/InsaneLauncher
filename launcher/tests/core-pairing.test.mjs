@@ -151,3 +151,17 @@ test('changing game folders rechecks both a missing file and its recovery withou
   assert.equal(s.calls.filter(c => c === 'pc_checks').length, 2)
   assert.ok(!s.calls.includes('runtime_status'))
 })
+
+test('a failed write keeps the shader folder, also for a later save and a second click', async () => {
+  const s = fixture()
+  s.failSave = true
+  assert.equal(await s.changePath('shaderReplace', ''), false)
+  assert.equal(s.error.message, 'write refused')
+  assert.equal(s.config.paths.shaderReplace, 'custom')
+  s.failSave = false
+  await s.saveConfig()
+  assert.equal(s.saved.paths.shaderReplace, 'custom', 'an unrelated save must not carry the failed change')
+  assert.equal(await s.changePath('shaderReplace', ''), true)
+  assert.equal(s.saved.paths.shaderReplace, '')
+  assert.equal(s.config.paths.shaderReplace, '')
+})

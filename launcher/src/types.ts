@@ -52,7 +52,6 @@ export interface LaunchOptions {
   subrenderWorkers: number
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
-  perfOverlay: boolean
   hidePipelineBanner: boolean
   autoMinimize: boolean
   autoRuntimes: boolean
@@ -65,11 +64,13 @@ export interface LaunchOptions {
   allowTearing: boolean
   vsync: boolean
   asyncCompute: boolean
+  steadierSound: boolean
   weatherFix: boolean
   rainFix: boolean
   d16Bias: boolean
   largePages: boolean
   gpuCrashDiagnostics: boolean
+  gpuCrashAuto: boolean
   dsInput: 'auto' | 'native' | 'sdl'
   dsTriggers: boolean
   dsTriggerStrength: string
@@ -322,8 +323,14 @@ export interface SetupOutcome {
 export interface SaveSource {
   dataDir: string
   label: string
+  /** Only those the game shows. */
   slots: number
+  otherProfiles: number
   newest: number
+  /** The folder in use has no saves that an import would replace. */
+  importable: boolean
+  /** False for a folder used before on a network or removable drive. */
+  checked: boolean
 }
 
 export interface AchievementItem {

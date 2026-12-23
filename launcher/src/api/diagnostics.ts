@@ -5,6 +5,8 @@ export interface Crash {
   id: string
   /** Unsigned process status, or null when the OS supplied no exit code. */
   exitCode: number | null
+  /** The fault, where the process ended with another status after it. The module is the fault's. */
+  exceptionCode?: number | null
   faultingModule: string | null
   likelyCause: string
   nextSteps: string[]

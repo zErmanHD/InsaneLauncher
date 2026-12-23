@@ -65,7 +65,9 @@ export async function setLanguage(value: string, system: string | null): Promise
   const next = preference === 'auto' ? systemLocale(system ? [system] : navigator.languages) : preference
   const table = await catalogs[next]()
   if (serial !== request) return null
-  messages = table
+  // Catalog keys still use the upstream name, while the launcher and its native
+  // side send Insane. Index both under one spelling.
+  messages = Object.fromEntries(Object.entries(table).map(([key, text]) => [rebrand(key), text]))
   language = next
   document.documentElement.lang = next
   document.documentElement.dir = next === 'ar' ? 'rtl' : 'ltr'
@@ -90,8 +92,14 @@ function rebrand(text: string): string {
     .replace(/\bvodka-win64\.zip\b/gi, 'insane-win64.zip')
 }
 
+/** Whether the current catalog translates this exact message. */
+export function hasMessage(source: string): boolean {
+  return Object.hasOwn(messages, rebrand(source))
+}
+
 export function t(source: string, ...args: (string | number)[]): string {
-  const text = rebrand(Object.hasOwn(messages, source) ? messages[source] : source)
+  const key = rebrand(source)
+  const text = rebrand(Object.hasOwn(messages, key) ? messages[key] : source)
   if (!args.length) return text
   // Keep the two operands together in an RTL sentence. The inner isolates
   // still protect each operand (including Arabic digits and localized units).

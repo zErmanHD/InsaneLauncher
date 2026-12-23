@@ -33,6 +33,7 @@ pub(crate) use environment::LAUNCH_RT;
 use environment::*;
 mod evidence;
 use evidence::*;
+mod gpu_details;
 mod output;
 pub(crate) use output::Output;
 use output::read_lines;

@@ -273,6 +273,8 @@ pub fn clean_exit(code: u32) {
             session.end();
         }
     }
+    // Last, as it only writes to the log.
+    crate::ram::end();
 }
 
 pub fn ask(on: Option<bool>) {

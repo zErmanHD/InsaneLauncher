@@ -3,11 +3,39 @@ use super::*;
 /// The loader appends one timestamped record per panic or fault. A stack alone
 /// can exceed 24 lines, and the previous run can be just seconds old.
 pub(super) fn latest_crash_record(text: &str, pid: u32, started: u64) -> Option<&str> {
+    let mut records = child_records(text, pid, started);
+    let latest = records.next()?;
+    if !crash_reporter_breakpoint(latest.lines().next().unwrap_or_default()) {
+        return Some(latest);
+    }
+    // The title's crash reporter writes its own record right after the
+    // fault it reports, once or more. Prefer that fault when this child
+    // recorded it.
+    let header = |record: &str| record.lines().next().unwrap_or_default().to_owned();
+    let fault = records
+        .find(|record| !crash_reporter_breakpoint(&header(record)))
+        .filter(|record| header(record).starts_with("larp: unhandled exception "));
+    Some(fault.unwrap_or(latest))
+}
+
+/// [`latest_crash_record`] with the crash reporter's own header behind the
+/// fault where it came last, as stderr's evidence has it.
+pub(super) fn crash_record(text: &str, pid: u32, started: u64) -> Option<String> {
+    let record = latest_crash_record(text, pid, started)?;
+    let last = child_records(text, pid, started).next()?;
+    Some(match last.lines().find(|line| crash_reporter_breakpoint(line)) {
+        Some(reporter) if last != record => format!("{record}\n{reporter}"),
+        _ => record.to_owned(),
+    })
+}
+
+/// This child's records, newest first.
+fn child_records(text: &str, pid: u32, started: u64) -> impl Iterator<Item = &str> {
     // A title line may itself quote a timestamp. Only a complete header at
     // the start of a line can end the previous report.
     let mut end = text.len();
     text.rmatch_indices("unix time ")
-        .find_map(|(start, marker)| {
+        .filter_map(move |(start, marker)| {
             if start != 0 && !text[..start].ends_with('\n') {
                 return None;
             }
@@ -33,31 +61,60 @@ fn crash_file(report: &RunReport, root: &Path, data_dir: &Path) -> String {
             file.seek(SeekFrom::Start(start)).ok()?;
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes).ok()?;
-            latest_crash_record(&String::from_utf8_lossy(&bytes), report.pid, report.started)
-                .map(str::to_owned)
+            crash_record(&String::from_utf8_lossy(&bytes), report.pid, report.started)
         })
         .unwrap_or_default()
 }
 
-fn crash_evidence(report: &RunReport, root: &Path, data_dir: &Path) -> (String, FaultStack) {
+pub(super) fn crash_evidence(report: &RunReport, root: &Path, data_dir: &Path) -> (String, FaultStack) {
     let diagnostics = &report.diagnostics;
-    let tail = diagnostics.fault.join("\n");
+    let mut tail = diagnostics.fault.join("\n");
     let stack = &diagnostics.stack;
+    let reporter = |text: &str| text.lines().find(|line| crash_reporter_breakpoint(line)).map(str::to_owned);
     // Stderr wins. A truncated stack can only be completed by the same
     // child's record, with the same fault header and the same frame prefix.
-    if !tail.is_empty() && (!tail.starts_with("unhandled exception ") || stack.frames.len() == FaultStack::LIMIT) {
+    // That record also has the half of a fault and its crash reporter that
+    // stderr lost, however many frames either has.
+    let only_reporter = tail.lines().next().is_some_and(crash_reporter_breakpoint);
+    let unexplained = report.exit.code() == Some(BREAKPOINT as i32) && reporter(&tail).is_none();
+    let whole = stack.frames.len() == FaultStack::LIMIT && !only_reporter && !unexplained;
+    if !tail.is_empty() && (!tail.starts_with("unhandled exception ") || whole) {
         return (tail, stack.clone());
     }
-    let record = crash_file(report, root, data_dir);
+    let mut record = crash_file(report, root, data_dir);
     let (header, file_stack) = FaultStack::from_record(&record);
+    let joined = |text: &mut String, other: &str| {
+        if reporter(text).is_none()
+            && let Some(line) = reporter(other)
+        {
+            text.push('\n');
+            text.push_str(&line);
+        }
+    };
     if tail.is_empty() {
         (record, file_stack)
-    } else if header == tail.lines().next() && file_stack.frames.starts_with(&stack.frames) {
-        (tail, file_stack)
+    } else if only_reporter && header.is_some_and(|header| !crash_reporter_breakpoint(header)) {
+        joined(&mut record, &tail);
+        (record, file_stack)
     } else {
-        (tail, stack.clone())
+        let same = header == tail.lines().next();
+        // Of another fault in the file, the reporter may be that one's.
+        if same || header.is_some_and(crash_reporter_breakpoint) {
+            joined(&mut tail, &record);
+        }
+        // Stderr can lose this line as well.
+        if same
+            && card_wait_at_fault(&tail).is_none()
+            && let Some(s) = card_wait_at_fault(&record)
+        {
+            tail.push_str(&format!("\ncard wait under way: {s} s"));
+        }
+        let longer = same && file_stack.frames.starts_with(&stack.frames);
+        (tail, if longer { file_stack } else { stack.clone() })
     }
 }
+
+const BREAKPOINT: u32 = 0x8000_0003;
 
 pub(super) fn diagnose_exit(
     kind: Kind,
@@ -107,7 +164,9 @@ pub(super) fn diagnose_exit(
     // Use the same rule for the Play card and the launcher log, before
     // falling back to generic access violation or paging file advice.
     let message = match &crash {
-        Some(card) if card.id == "rtss-dlss-fg" => crash::rtss_message(),
+        Some(card) if matches!(card.id, "rtss-dlss-fg" | "gpu-wait" | "gpu-waited" | "watchdog" | "nvidia-driver") => {
+            card.message()
+        }
         _ => diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail),
     };
     (message, startup, crash)
@@ -130,17 +189,23 @@ pub(super) fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> Stri
     )
 }
 
-/// The last unhandled exception header: its code and, when it names one,
+/// The last unhandled exception header (the one before it where that is the
+/// title's crash reporter): its code and, when it names one,
 /// its site `(module, offset)`. Never a caller, a first-chance exception or
 /// a quoted line. The loader prints optional details after the site, and
 /// registers, frames and title output after the header.
 pub(super) fn last_unhandled(lower: &str) -> Option<(u32, Option<(&str, u64)>)> {
-    let header = lower.lines().rev().find_map(|line| {
+    let mut headers = lower.lines().rev().filter_map(|line| {
         let line = line.trim();
-        line.strip_prefix("larp: ")
-            .unwrap_or(line)
-            .strip_prefix("unhandled exception ")
-    })?;
+        let line = line.strip_prefix("larp: ").unwrap_or(line);
+        Some((line, line.strip_prefix("unhandled exception ")?))
+    });
+    let (line, mut header) = headers.next()?;
+    if crash_reporter_breakpoint(line)
+        && let Some((_, fault)) = headers.find(|(line, _)| !crash_reporter_breakpoint(line))
+    {
+        header = fault;
+    }
     let (reported, location) = header.split_once(" at ")?;
     let code = u32::from_str_radix(reported.strip_prefix("0x")?, 16).ok()?;
     let site = location.split_whitespace().next().and_then(|token| {
@@ -162,12 +227,16 @@ pub(super) fn fault_site(lower: &str, code: u32) -> Option<(&str, u64)> {
     }
 }
 
-/// A child that ends with 0xC0000409 (a fail-fast) after reporting an
-/// unhandled exception of another kind: that exception is the primary
-/// fault, the exit status only how the process ended. `lower` holds only
-/// this child's evidence (its stderr fault, or its own crash record).
+/// A child that ends with 0xC0000409 (a fail-fast), or with 0x80000003 from
+/// the title's crash reporter ([`crash_reporter_breakpoint`]), after
+/// reporting an unhandled exception of another kind: that exception is the
+/// primary fault, the exit status only how the process ended. `lower` holds
+/// only this child's evidence (its stderr fault, or its own crash record).
 pub(super) fn primary_exception(exit: u32, lower: &str) -> Option<(u32, Option<(&str, u64)>)> {
-    if exit != 0xC000_0409 {
+    // A breakpoint that nothing reported may be any: the fault before it
+    // explains only the crash reporter's.
+    let follows = exit == 0xC000_0409 || exit == BREAKPOINT && lower.lines().any(crash_reporter_breakpoint);
+    if !follows {
         return None;
     }
     last_unhandled(lower).filter(|&(code, _)| code != exit)
@@ -337,6 +406,9 @@ pub(super) fn diagnose_run(
             format!("{} stopped unexpectedly (0xC0000409). This code alone does not identify the cause. Check launcher.log for the last error (System → Logs → Open Logs Folder).", kind.label())
         }
         0x8000_0003 => {
+            if let Some((primary, _)) = primary_exception(hex, &lower) {
+                return diagnose_run(kind, Some(primary as i32), panic, crash_tail);
+            }
             if game_offset == Some(0x3e42541) {
                 "Game Assertion (0x80000003): Missing data\\ttdb\\graphics\\ttdb_graphics.ttpf in your game folder. Re-verify your game dump.".into()
             } else if matches!(game_offset, Some(0x2237178 | 0x2237320)) {

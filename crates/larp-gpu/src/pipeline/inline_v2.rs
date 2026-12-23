@@ -307,6 +307,7 @@ pub(super) fn legacy_pass() -> blake3::Hash {
     let crlf = source.contains("\r\n");
     let s = source
         .replace("\r\n", "\n")
+        .replace("pub(crate) mod rr_raw;\n", "")
         .replace(
             "super::inline_v2::legacy_pass()",
             r#"blake3::hash(include_bytes!("pipeline.rs"))"#,
@@ -324,6 +325,20 @@ pub(super) fn legacy_pass() -> blake3::Hash {
         .replace(
             "budget_for(max, headroom::sample(headroom::MAX_AGE).map(|(commit, ram, _)| (commit, ram)))",
             "budget_for(max, make::avail_memory_headroom())",
+        )
+        // The quad mask variant of a replaced pixel program (`Shader::quad_translated`).
+        .replace(
+            "    /// (`larp_shader::emit::translate_quad_masked`). A replacement has none of\n    /// its own: draws of its program with a quad sample mask (one detail level\n    /// fading into the next) run the translation's. None for other stages and\n    /// for a program that does not translate: drawn whole. Each is said once.\n",
+            "    /// (`larp_shader::emit::translate_quad_masked`). None for other stages, for\n    /// a program that does not translate, and for one whose code is a\n    /// replacement's (a replacement has no variant): its draws with a quad\n    /// sample mask are drawn whole. Each is said once.\n",
+        )
+        .replace(
+            "                if self.stage != \"pixel\" || self.translated().is_none() {\n                    return None;\n                }\n",
+            "                if self.stage != \"pixel\" || self.translated()?.replaced {\n                    if self.stage == \"pixel\" {\n                        tracing::warn!(\n                            hash = %self.hash,\n                            \"quad mask variant: none for a replaced pixel program, its draws with a quad sample \\\n                             mask are drawn whole\"\n                        );\n                    }\n                    return None;\n                }\n",
+        )
+        // The view heap's limits before a replacement is looked up (`Shader::translated_slow`).
+        .replace(
+            "                // Its replacement's bindings depend on the view heap's limits: they are settled first, and a\n                // second thread waits here while the first one probes.\n                crate::descriptor::host::probe_view_limit();\n",
+            "",
         )
         .replace(
             "\n            .or_else(|| inline_v2::specialize(container, hash, host))",

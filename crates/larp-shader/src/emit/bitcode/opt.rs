@@ -64,6 +64,7 @@ use crate::emit::shader::{
 
 mod amd_branches;
 mod guarded;
+mod values;
 use amd_branches::AmdBranches;
 
 /// Dead-code elimination.
@@ -203,6 +204,7 @@ impl WaveUniform {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CseScope {
     AllCrossBlock,
+    LocalLaneMasks,
     NoFixedCrossBlock,
     LocalPressureOps,
     AllBlockLocal,
@@ -1836,6 +1838,12 @@ impl Module {
             && args.get(2).is_some_and(|&idx| self.int_k(idx).is_some())
     }
 
+    fn is_lane_mask(&self, i: u32) -> bool {
+        let inst = &self.insts[i as usize];
+        matches!(inst.op, Op::Bin(Bin::And | Bin::Or | Bin::Xor, ..))
+            && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(1))
+    }
+
     fn is_pressure_local_op(&self, i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Call(f, args) => {
@@ -2119,6 +2127,24 @@ impl Module {
         profile: crate::emit::by_hash::OptProfile,
         branches: AmdBranches,
     ) {
+        self.optimise_with_limits(
+            passes,
+            profile,
+            branches,
+            values::MIN_MERGED,
+            values::MIN_SHARE,
+        );
+    }
+
+    /// Returns whether the module kept the shared value placement.
+    fn optimise_with_limits(
+        &mut self,
+        passes: u32,
+        profile: crate::emit::by_hash::OptProfile,
+        branches: AmdBranches,
+        least_merged: usize,
+        least_share: usize,
+    ) -> bool {
         if passes & DEAD != 0 {
             self.relax_class_products();
         }
@@ -2296,6 +2322,9 @@ impl Module {
             }
             self.narrow_raw_loads();
         }
+        // Placement ends with a merge that can expose another negated branch.
+        let placed =
+            self.place_shared && self.place_shared_values(passes, cfg, least_merged, least_share);
         self.finish_control_flow(passes, branches);
         if passes & DEAD != 0 {
             if passes & REUSE != 0
@@ -2336,6 +2365,7 @@ impl Module {
         if crate::emit::by_hash::current_hash() == ROAD_MATERIAL {
             self.road_normal_gradients();
         }
+        placed
     }
 
     /// The road material ([`ROAD_MATERIAL`]) reads the normals of its four
@@ -7151,6 +7181,7 @@ impl Module {
         if self.blocks.is_empty() {
             return false;
         }
+        let local_lane_masks = crate::emit::by_hash::local_lane_masks();
         let mut index_kinds = self.heap_index_kinds();
         let kinds_apart = |kinds: &[u8], i: u32, first: V| {
             let V::Inst(f) = first else { return false };
@@ -7373,6 +7404,7 @@ impl Module {
                     };
                     let keep_local = match cfg.cse {
                         CseScope::AllCrossBlock => false,
+                        CseScope::LocalLaneMasks => self.is_lane_mask(i),
                         CseScope::NoFixedCrossBlock => {
                             class == Effect::Reads || self.is_host_table_or_extract(i)
                         }
@@ -7381,6 +7413,7 @@ impl Module {
                         }
                         CseScope::AllBlockLocal => true,
                     };
+                    let keep_local = keep_local || (local_lane_masks && self.is_lane_mask(i));
                     if keep_local {
                         if let Lookup::Hit(first) = local_known.get_or_insert(&ctx, i)
                             && !kinds_apart(&index_kinds, i, first)
@@ -15816,15 +15849,15 @@ mod pr3145_tests {
     use super::*;
 
     /// `main` with one block and a function of each kind of effect.
-    struct Kit {
-        m: Module,
-        b: usize,
-        pure: V,
-        reads: V,
-        writes: V,
+    pub(super) struct Kit {
+        pub(super) m: Module,
+        pub(super) b: usize,
+        pub(super) pure: V,
+        pub(super) reads: V,
+        pub(super) writes: V,
     }
 
-    fn kit() -> Kit {
+    pub(super) fn kit() -> Kit {
         let mut m = Module::default();
         let i32t = m.int(32);
         let void = m.void();
@@ -16212,6 +16245,23 @@ mod pr3145_tests {
             then,
             other,
             join,
+        }
+    }
+
+    #[test]
+    fn lane_masks_are_only_boolean_logic() {
+        let Diamond { mut k, x, y, c, .. } = diamond();
+        let d = k.m.cmp(k.b, pred::IULT, y, x);
+        let is_mask = |m: &Module, v| {
+            let V::Inst(i) = v else { unreachable!() };
+            m.is_lane_mask(i)
+        };
+        assert!(!is_mask(&k.m, d));
+        for op in [Bin::And, Bin::Or, Bin::Xor] {
+            let mask = k.m.bin(k.b, op, c, d);
+            let word = k.m.bin(k.b, op, x, y);
+            assert!(is_mask(&k.m, mask));
+            assert!(!is_mask(&k.m, word));
         }
     }
 
@@ -17461,6 +17511,7 @@ mod pr3145_tests {
     #[test]
     fn every_pass_leaves_what_random_programs_store() {
         let mut removed = 0;
+        let mut placements = 0;
         for seed in 1..=400u64 {
             let plain = random_program(seed);
             let inputs: Vec<Vec<u32>> = (0..6u32)
@@ -17510,8 +17561,35 @@ mod pr3145_tests {
                 }
                 m.write();
             }
+            // Small random programs rarely meet either production threshold.
+            let mut placed = random_program(seed);
+            placed.place_shared = true;
+            let profile = crate::emit::by_hash::current_opt_profile();
+            if placed.optimise_with_limits(ALL, profile, AmdBranches::Plain, 0, 0) {
+                placements += 1;
+            }
+            // Placement can leave a branch on a negated test, which AMD's
+            // driver can take the wrong way (`branch_on_plain_conditions`).
+            for (block, _) in placed
+                .blocks
+                .iter()
+                .zip(placed.reached())
+                .filter(|(_, r)| *r)
+            {
+                if let Some(Term::CondBr(c, t, f)) = block.term {
+                    assert!(
+                        t == f || placed.bool_not(c).is_none(),
+                        "seed {seed}, negated branch"
+                    );
+                }
+            }
+            for (i, want) in inputs.iter().zip(&expected) {
+                assert_eq!(&run(&placed, i), want, "seed {seed}, shared values");
+            }
+            placed.write();
         }
         // The programs are of the wasteful kind: the passes find work.
+        assert!(placements > 0, "no random program exercised placement");
         assert!(removed > 4000, "{removed} instructions removed");
     }
 

@@ -20,6 +20,9 @@ use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usa
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
 
+// rr-raw:begin
+mod rr_raw;
+// rr-raw:end
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
@@ -566,6 +569,14 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+}
+
+/// `LARP_PLACE_VALUES` (default on; `0`, `off` or `false` turns it off): on a
+/// Radeon card, a compute program that repeats much of its arithmetic in
+/// sibling branches makes it once (`super::bitcode::opt::values`).
+pub(crate) fn place_values() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_PLACE_VALUES"))
 }
 
 enum Stop {
@@ -1340,6 +1351,10 @@ fn plan_latches(
 }
 
 struct Lower<'a> {
+    // rr-raw:begin
+    raw: rr_raw::Sites,
+    capture: Option<Vec<V>>,
+    // rr-raw:end
     s: Shader,
     x: &'a Parts<'a>,
     shared: &'a Shared,
@@ -1599,6 +1614,8 @@ struct Lower<'a> {
     quad_whole: Option<Option<Vec<bool>>>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
     quad_pos: Option<V>,
+    /// Whether this lane is a helper, asked once at the entry ([`with_helper_at_entry`]).
+    helper_at_entry: Option<V>,
     /// [`all_lane_blocks`], made at a compute program's first sample with derivatives
     /// ([`Self::quad_lanes`]).
     quad_every: Option<Option<Vec<bool>>>,
@@ -3443,6 +3460,8 @@ thread_local! {
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_kills_going_on`].
     static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_helper_at_entry`].
+    static HELPER_AT_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// [from larp #3535] Runs `f` with every lane of a pixel program going on past its kills
@@ -3453,6 +3472,15 @@ thread_local! {
 /// kill inside a per-lane branch.
 pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&KILLS_GO_ON, true, f)
+}
+
+/// Runs `f` with a program that every lane goes on past its kills ([`with_kills_going_on`])
+/// asking `isHelperLane` once, at its entry, instead of in each waterfall loop
+/// ([`Lower::helper_reads_own`]) (`LARP_HELPER_AT_ENTRY`). Query after any entry quad
+/// discard. Later discards are at export or return, so no further lane entering the
+/// loop changes helper status (#1832).
+pub(super) fn with_helper_at_entry<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&HELPER_AT_ENTRY, true, f)
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -4144,6 +4172,10 @@ impl<'a> Lower<'a> {
             )
         });
         Lower {
+            // rr-raw:begin
+            raw: rr_raw::Sites::current(),
+            capture: None,
+            // rr-raw:end
             s,
             x,
             shared,
@@ -4289,6 +4321,7 @@ impl<'a> Lower<'a> {
             quad_live_on: HashSet::new(),
             quad_whole: None,
             quad_pos: None,
+            helper_at_entry: None,
             quad_every: None,
             left: if crate::ir::gone_on() { crate::ir::left(p) } else { Vec::new() },
             inner: vec![None; p.blocks.len()],
@@ -5099,6 +5132,9 @@ impl<'a> Lower<'a> {
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
+        // rr-raw:begin
+        self.raw.verify()?;
+        // rr-raw:end
         let mesh_shape = self.mesh_shape_now();
         if let Some(stride) = self.exchange_bank_stride {
             if self.exchange_bank_pairs >= 2 && self.exchange_sites.len() >= 2 {
@@ -7946,6 +7982,12 @@ impl<'a> Lower<'a> {
 
     /// [`Self::write`] of a dword already placed (SDWA applied).
     fn write_placed(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
+        // rr-raw:begin
+        if let Some(values) = &mut self.capture {
+            values.push(x);
+            return;
+        }
+        // rr-raw:end
         let Some(new) = inst.write(reg) else { return };
         // (the register's old value is the register's, not what the scalars made)
         let free = std::mem::replace(&mut self.free_on, false);
@@ -8603,7 +8645,19 @@ impl<'a> Lower<'a> {
             return first;
         }
         let c = self.cur;
-        let helper = self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+        let helper = if KILLS_GO_ON.get() && HELPER_AT_ENTRY.get() {
+            match self.helper_at_entry {
+                Some(h) => h,
+                None => {
+                    let e = self.s.entry;
+                    let h = self.s.op(e, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+                    self.helper_at_entry = Some(h);
+                    h
+                }
+            }
+        } else {
+            self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[])
+        };
         self.s.m.select(c, helper, own, first)
     }
 
@@ -14224,6 +14278,9 @@ impl<'a> Lower<'a> {
                     Cast::UiToFp
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
+                // rr-raw:begin
+                let r = self.raw_ray(inst, r)?;
+                // rr-raw:end
                 float(self, r)
             }
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
@@ -14387,6 +14444,9 @@ impl<'a> Lower<'a> {
                 let a = self.modified_src_bits(inst, 0)?;
                 let bb = self.modified_src_bits(inst, 1)?;
                 let r = self.s.m.select(c, cond, bb, a);
+                // rr-raw:begin
+                let r = self.raw_tag(inst, r)?;
+                // rr-raw:end
                 write_bits(self, r)
             }
             "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
@@ -14624,6 +14684,9 @@ impl<'a> Lower<'a> {
             }
             _ => {
                 let r = self.integer(inst, name)?;
+                // rr-raw:begin
+                let r = self.raw_cycle(inst, r)?;
+                // rr-raw:end
                 int(self, r)
             }
         }
@@ -15940,6 +16003,9 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(inst.name()),
         };
+        // rr-raw:begin
+        let r = self.raw_compare(inst, r)?;
+        // rr-raw:end
         self.lane_bits_for(inst, r);
         Ok(())
     }
@@ -19962,6 +20028,10 @@ pub(super) mod int_image_load_tests {
             words.extend_from_slice(&vop3(0x366, 4, 193, if lo { 256 + 4 } else { 128 + add }, 128));
         }
         words.extend_from_slice(&[vop1(0x006, 4, 256 + 4), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
+        emit_pixel_words(wave64, &words)
+    }
+
+    fn emit_pixel_words(wave64: bool, words: &[u32]) -> Vec<u8> {
         let native = NativeProgram {
             stage: HwStage::Ps,
             wave64,
@@ -20007,6 +20077,99 @@ pub(super) mod int_image_load_tests {
         })
         .expect("lower");
         lowered.dxil
+    }
+
+    // Resolve calls by their relative function IDs, counting only non-void
+    // results. Track the block and instruction order in the actual bitcode.
+    fn pixel_calls(dxil: &[u8]) -> Vec<(usize, String)> {
+        let mut names = std::collections::HashMap::new();
+        let (mut id, mut block) = (0u64, 0usize);
+        let mut calls = Vec::new();
+        dxil_records(dxil, |section, code, ops| match (section, code) {
+            (8, 7 | 8) | (11, 3 | 4 | 6 | 7) => id += 1,
+            (14, 1) => {
+                let name: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                names.insert(ops[0], name);
+            }
+            (12, 1) => {}
+            (12, 10 | 11) => block += 1,
+            (12, 34) => {
+                let name = &names[&(id - ops[3])];
+                if name != "dx.op.discard" && !name.starts_with("dx.op.storeOutput.") {
+                    id += 1;
+                }
+                calls.push((block, name.clone()));
+            }
+            (12, _) => id += 1,
+            _ => {}
+        });
+        calls
+    }
+
+    #[test]
+    fn waterfall_reuses_one_helper_query_after_the_quad_discard() {
+        use crate::emit::{RDNA_DISCARD_PROGRAMS, TranslatorFacts, with_discard_helpers, with_facts};
+        // Disable the optional passes in a fresh process so CSE cannot
+        // hide a second helper query or remove the waterfall fixture.
+        const CHILD: &str = "TEST_WATERFALL_HELPERS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("LARP_SHADER_OPT", "0")
+                .env_remove("LARP_HELPER_AT_ENTRY")
+                .output().unwrap();
+            let out = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && out.contains("1 passed"),
+                "{out} {}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let mut words = vop3(0x365, 4, 193, 128, 128).to_vec(); // lane number
+        words.extend([
+            vop2(0x25, 5, 4, 129), // v5 = lane + 1
+            0x7d84_0880, // v_cmp_eq_u32 vcc, 0, v4
+            0x8a02_6a7e, // s_andn2_b32 s2, exec_lo, vcc_lo
+            s_cbranch_scc0(12), // no live lanes: skip to the final end
+            0xbefe_0902, // s_wqm_b32 exec_lo, s2
+            vop1(2, 3, 260), // waterfall: first lane's v4 and v5
+            vop1(2, 4, 261),
+            0x7d84_0803, // v_cmp_eq_u32 vcc, s3, v4
+            0xbe85_3c6a, // s_and_saveexec_b32 s5, vcc_lo
+            vop1(0x006, 6, 3),
+            vop1(0x006, 7, 4),
+            0x897e_057e, // s_xor_b32 exec_lo, exec_lo, s5
+            0xbf89_fff8, // s_cbranch_execnz to the first read
+            s_mov_b32(126, 2), // export only the live lanes
+            0xf800_180f, 0x0706_0706,
+            S_ENDPGM,
+        ]);
+        let facts = TranslatorFacts { rdna3: true, ..Default::default() };
+        for quad in [false, true] {
+            for listed in [true, false] {
+                let hash = if listed { RDNA_DISCARD_PROGRAMS[0] } else { 0 };
+                let emit = || with_facts(facts, || with_discard_helpers(hash, || emit_pixel_words(false, &words)));
+                let dxil = if quad { super::with_quad_mask(emit) } else { emit() };
+                let calls = pixel_calls(&dxil);
+                let blocks = |name: &str| calls.iter().filter(|c| c.1 == name).map(|c| c.0).collect::<Vec<_>>();
+                let reads = blocks("dx.op.waveReadLaneFirst.i32");
+                assert_eq!(reads.len(), 2, "{calls:?}");
+                assert!(reads.iter().all(|&b| b != 0));
+                let helpers = blocks("dx.op.isHelperLane.i1");
+                if listed {
+                    assert_eq!(helpers, [0], "{calls:?}");
+                    let entry: Vec<_> = calls.iter().filter(|c| c.0 == 0)
+                        .map(|c| c.1.as_str()).filter(|n| matches!(*n, "dx.op.discard" | "dx.op.isHelperLane.i1"))
+                        .collect();
+                    if quad {
+                        assert_eq!(entry, ["dx.op.discard", "dx.op.isHelperLane.i1"]);
+                    } else {
+                        assert_eq!(entry, ["dx.op.isHelperLane.i1"]);
+                    }
+                } else {
+                    assert_eq!(helpers, reads);
+                }
+            }
+        }
     }
 
     #[test]

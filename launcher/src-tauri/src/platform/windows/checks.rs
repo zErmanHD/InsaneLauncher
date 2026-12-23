@@ -649,6 +649,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
         } else {
             checks.extend(check_nvprofile(&facts, exe, root));
         }
+        checks.extend(super::driver_cache::check(&facts, &config.paths.cache_dir));
         checks.extend(check_gpu_preference(&facts, exe));
     }
     checks.extend(check_hags(&facts));

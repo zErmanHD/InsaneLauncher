@@ -78,11 +78,12 @@ pub(super) fn reset(keep_frame: Option<u64>) {
 
 /// Unlike a target rebuild, a dispatch reset follows the current scene's
 /// bindings. Keep hit distance and camera data recorded with them or later.
-pub(crate) fn camera_cut(now: u64) {
+pub(crate) fn camera_cut(now: u64, upscale: u64) {
+    super::hit::cut(upscale);
     let kept = LATEST.lock().unwrap_or_else(|e| e.into_inner()).camera_cut(now, super::fresh_frames());
     let stale = |frame: u64| kept.is_none_or(|first| frame < first);
-    let _ = super::HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| stale(*frame));
-    let _ = super::VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| stale(*frame));
+    let _ = super::HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| *frame < upscale);
+    let _ = super::VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| *frame < upscale);
     super::water::forget(stale);
 }
 

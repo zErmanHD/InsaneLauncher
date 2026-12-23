@@ -1180,3 +1180,143 @@ fn zlib_rpf_assert_offsets_diagnose_as_corrupted_rpf() {
         );
     }
 }
+
+// #5072, #4901: the title's crash reporter stops at +0x22106e0 on its own
+// thread, about a second after the fault it reports.
+const GAME_AV: &str = "larp: unhandled exception 0xc0000005 at VCRUNTIME140.dll+0x1cc66 (read 0xf8: nothing mapped there)";
+const REPORTER: &str =
+    "larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x22106e0";
+
+#[test]
+fn crash_reporter_breakpoint_matches_only_its_own_site() {
+    assert!(crash_reporter_breakpoint(REPORTER));
+    assert!(crash_reporter_breakpoint(
+        REPORTER.trim_start_matches("larp: ")
+    ));
+    assert!(crash_reporter_breakpoint(&format!("  {REPORTER}\r")));
+    for other in [
+        BREAK.to_owned(),
+        GAME_AV.to_owned(),
+        REPORTER.replace("unhandled", "first-chance"),
+        REPORTER.replace("0x80000003", "0xc0000005"),
+        REPORTER.replace("b99f876b74d4a77f", "b99f876b74d4a77"),
+        REPORTER.replace("larp-image-", "other-"),
+        format!("{REPORTER}0"),
+        format!("  title said: {REPORTER}"),
+    ] {
+        assert!(!crash_reporter_breakpoint(&other), "{other}");
+    }
+}
+
+#[test]
+fn crash_reporter_breakpoint_keeps_the_fault_it_follows() {
+    let first_chance = |header: &str| header.replace("unhandled", "first-chance");
+    let d = diagnostics(&[
+        &first_chance(GAME_AV),
+        GAME_AV,
+        "  rax 0x133217878",
+        "  #0  VCRUNTIME140.dll+0x1cc66",
+        "  #1  larp-image-b99f876b74d4a77f.dll+0x3de4e50",
+        &first_chance(REPORTER),
+        REPORTER,
+        "  #0  larp-image-b99f876b74d4a77f.dll+0x22106e0",
+        "  #1  larp-image-b99f876b74d4a77f.dll+0x2219650",
+    ]);
+    let stderr = d.fault.join("\n");
+    let stripped = |header: &str| header.trim_start_matches("larp: ").to_owned();
+    assert_eq!(stderr, format!("{}\n{}", stripped(GAME_AV), stripped(REPORTER)));
+    // A second one is the same news.
+    assert_eq!(diagnostics(&[GAME_AV, REPORTER, REPORTER]).fault.join("\n"), stderr);
+    // A fault printed without frames never borrows the breakpoint's.
+    let bare = diagnostics(&[GAME_AV, REPORTER, "  #0  larp-image-b99f876b74d4a77f.dll+0x22106e0"]);
+    assert!(bare.stack.frames.is_empty());
+    // crashes.log holds one record per exception, the breakpoint's last.
+    let log = format!(
+        "unix time 18, process 42\n{GAME_AV}\n  #0  VCRUNTIME140.dll+0x1cc66\n\
+         unix time 19, process 42\n{REPORTER}\n  #0  larp-image-b99f876b74d4a77f.dll+0x22106e0\n"
+    );
+    let again = format!("{log}unix time 20, process 42\n{REPORTER}\n");
+    assert_eq!(latest_crash_record(&again, 42, 17), latest_crash_record(&log, 42, 17));
+    let record = crash_record(&again, 42, 17).unwrap();
+    assert!(record.starts_with(GAME_AV) && record.ends_with(REPORTER), "{record}");
+    let (header, stack) = FaultStack::from_record(&record);
+    assert_eq!(header, Some(stripped(GAME_AV).as_str()));
+    assert_eq!(stack.frames, ["VCRUNTIME140.dll+0x1cc66"]);
+    for tail in [stderr.as_str(), &record] {
+        let message = diagnose_run(Kind::Play, BREAK_EXIT, None, tail);
+        assert!(
+            message.starts_with("Crash (0xC0000005 access violation)"),
+            "{message}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_fault_and_its_crash_reporter_are_joined_from_stderr_and_the_crash_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("7952987A");
+    fs::create_dir(&data).unwrap();
+    let frames: String = (0..9).map(|i| format!("  #{i}  VCRUNTIME140.dll+0x{i}\n")).collect();
+    let av = format!("{GAME_AV}\n{frames}");
+    let lines: Vec<_> = av.lines().collect();
+    let faults = format!("unix time 18, process 42\n{av}");
+    let both = format!("{faults}unix time 19, process 42\n{REPORTER}\nunix time 20, process 42\n{REPORTER}\n");
+    let alone = format!("unix time 19, process 42\n{REPORTER}\n");
+    let fewer = format!("unix time 18, process 42\n{}\n{alone}", lines[..3].join("\n"));
+    let card = |log: &str, stderr: &[&str]| {
+        fs::write(data.join("crashes.log"), log).unwrap();
+        let report = rtss_report(BREAK_EXIT.unwrap() as u32, stderr);
+        let (_, _, card) = diagnose_exit(Kind::Play, &report, temp.path(), temp.path(), None);
+        serde_json::to_value(card.unwrap()).unwrap()
+    };
+    // Whole in the file, each half on stderr, or one half in each.
+    let reporter = [REPORTER];
+    for (log, stderr) in [
+        (&both, &lines[..]), (&both, &lines[..1]), (&both, &lines[..3]), (&both, &reporter[..]), (&both, &lines[..0]),
+        (&faults, &reporter[..]), (&alone, &lines[..]), (&fewer, &lines[..]),
+    ] {
+        let card = card(log, stderr);
+        assert_eq!(card["id"], "access", "{log} {stderr:?}");
+        assert_eq!((&card["exitCode"], &card["exceptionCode"]), (&0x8000_0003_u32.into(), &0xc000_0005_u32.into()));
+        assert_eq!(card["faultingModule"], "vcruntime140.dll");
+    }
+    // Nothing says the crash reporter came, or it followed another fault.
+    assert_eq!(card(&faults, &lines)["id"], "breakpoint");
+    let other = both.replace("VCRUNTIME140.dll+0x1cc66", "other.dll+0x1");
+    assert_eq!(card(&other, &lines)["id"], "breakpoint");
+    // The card wait that stood at the fault, where stderr lost its line.
+    let game = "larp: unhandled exception 0xc0000005 at larp-image-abc.dll+0x23cf683";
+    let waited = format!("unix time 18, process 42\n{game}\n  card wait under way: 27 s\n");
+    assert_eq!(card(&waited, &[game, REPORTER])["id"], "gpu-wait");
+    assert_eq!(card(&waited, &reporter)["id"], "gpu-wait");
+    let another = waited.replace("0x23cf683", "0x2215c35");
+    assert_eq!(card(&another, &[game, REPORTER])["id"], "watchdog");
+    // The frames of stderr stay where the file has fewer.
+    fs::write(data.join("crashes.log"), &fewer).unwrap();
+    let (_, stack) = crash_evidence(&rtss_report(BREAK_EXIT.unwrap() as u32, &lines), temp.path(), temp.path());
+    assert_eq!(stack.frames.len(), diagnostics(&lines).stack.frames.len());
+}
+
+#[test]
+fn crash_reporter_breakpoint_alone_is_still_reported() {
+    let generic = "Game Assertion / Breakpoint (0x80000003)";
+    // Nothing before it, in this child's stderr or its crash records.
+    let stderr = diagnostics(&[REPORTER]).fault.join("\n");
+    assert!(crash_reporter_breakpoint(&stderr));
+    let alone = format!("unix time 19, process 42\n{REPORTER}\n");
+    let earlier_launch = format!("unix time 16, process 42\n{GAME_AV}\n{alone}");
+    let other_child = format!("unix time 18, process 142\n{GAME_AV}\n{alone}");
+    let panic = format!("unix time 18, process 42\nlarp: panic on thread \"main\": x\n{alone}");
+    let twice = format!("unix time 18, process 42\n{REPORTER}\n{alone}");
+    for log in [&alone, &earlier_launch, &other_child, &panic, &twice] {
+        assert_eq!(latest_crash_record(log, 42, 17), Some(REPORTER), "{log}");
+        assert_eq!(crash_record(log, 42, 17).as_deref(), Some(REPORTER), "{log}");
+    }
+    for tail in [stderr.as_str(), REPORTER] {
+        assert!(diagnose_run(Kind::Play, BREAK_EXIT, None, tail).starts_with(generic));
+    }
+    // Any other breakpoint still replaces an earlier fault, as before.
+    let other = diagnostics(&[GAME_AV, BREAK]).fault.join("\n");
+    assert_eq!(other, BREAK.trim_start_matches("larp: "));
+}

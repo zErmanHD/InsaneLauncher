@@ -225,7 +225,9 @@ impl At {
     #[allow(clippy::too_many_arguments)]
     fn read_for(&self, handle: u64, wants: bool, texinfo: usize, entry: u32, extra: u32, offset: u32, size: u32) {
         if wants {
-            self.read(texinfo, entry, extra, layer::read_into(handle, u64::from(offset), u64::from(size)), size);
+            let destination = layer::read_into(handle, u64::from(offset), u64::from(size));
+            larp_hle::modules::dstorage::score::buffer(texinfo, destination as usize, size);
+            self.read(texinfo, entry, extra, destination, size);
         } else {
             layer::not_read(u64::from(size));
         }
@@ -674,6 +676,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                         t.slot(texinfo).set_requested(entry.wanted());
                     }
                 } else {
+                    larp_hle::modules::dstorage::score::request(texinfo, w - cur);
                     if cur == 0 {
                         let texture = if n >= w {
                             // 0x140123043: the first residency, whole.
@@ -1044,6 +1047,7 @@ extern "system" fn swap_in(texinfo: u64, entry: u64) -> u64 {
     #[cfg(feature = "diagnostics")]
     let w = entry.wanted();
     swap_levels(at(), texinfo, entry);
+    larp_hle::modules::dstorage::score::swapped(texinfo);
     #[cfg(feature = "diagnostics")]
     if texinfo != 0 {
         larp_hle::texevents::mips::swapped(texinfo, w as u8);

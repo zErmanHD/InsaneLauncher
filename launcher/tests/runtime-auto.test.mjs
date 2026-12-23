@@ -106,12 +106,12 @@ test('all triggers use the recommended vendor stack and exclude optional and exp
   s.config.launch.useMfgUnlocker = true
   s.config.launch.mfgUnlocker = 'custom.dll'
   assert.ok(!s.ids('play').includes('mfg'))
-  // RTX 30 with FSR and frame generation off: the launch still loads the unlocker for F10.
+  // RTX 30 with FSR and frame generation off: no unlocker or Streamline is requested.
   Object.assign(s.values, { upscaler: 'fsr', frame_generation: 'off' })
   s.hardware = { vendorId: 0x10de, arch: 'ampere' }
-  assert.deepEqual(s.ids('play'), ['agility', 'sdl', 'fsr', 'streamline'])
+  assert.deepEqual(s.ids('play'), ['agility', 'sdl', 'fsr'])
   s.config.launch.mfgUnlocker = ''
-  assert.deepEqual(s.ids('play'), ['agility', 'sdl', 'fsr', 'streamline', 'mfg'])
+  assert.deepEqual(s.ids('play'), ['agility', 'sdl', 'fsr'])
   s.values.neural_rendering = 'on'
   assert.deepEqual(s.ids('play'), ['agility', 'sdl', 'fsr'])
   s.config.launch.dlssInt8 = 'm-int8'

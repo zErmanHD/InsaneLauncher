@@ -26,18 +26,15 @@ export function frameGenProvider(arch: string | undefined, int8: boolean, multip
   }
 }
 
-// The DLSS frame generation hook a launch loads. RTX 20/30 get it even while frame generation is
-// off or FSR generates, so F10 can switch DLSS on live. XeSS keeps it out. openNR pauses with the
-// unlocker, so with openNR on the unlocker loads only for a saved DLSS frame generation choice.
-// 'unlocker' still needs the player's opt-in. Keep in step with dlss_fg_runtime in the launcher backend.
-export function launchHook(arch: string | undefined, int8: boolean, multiplier: string, generator = 'dlss',
-  neuralRendering = false): 'unlocker' | 'int8' | 'none' {
+// Match dlss_fg_runtime. The INT8 proxy also supports upscaling, while the
+// unlocker only loads for active DLSS frame generation.
+export function launchHook(arch: string | undefined, int8: boolean, multiplier: string,
+  generator = 'dlss'): 'unlocker' | 'int8' | 'none' {
   const provider = frameGenProvider(arch, int8, multiplier, generator)
   if (provider === 'unlocker' || provider === 'int8') return provider
   const xess = generator === 'xess' && ['2x', '3x', '4x'].includes(multiplier)
   if (xess || !['ampere', 'rtx30', 'turing', 'rtx20'].includes(arch ?? '')) return 'none'
-  if (int8) return 'int8'
-  return neuralRendering ? 'none' : 'unlocker'
+  return int8 ? 'int8' : 'none'
 }
 
 export function warnNeuralRendering(neuralRendering: boolean, provider: ReturnType<typeof frameGenProvider>,
@@ -55,7 +52,6 @@ interface Selection {
   unlocker: boolean
   /** The player points to an unlocker DLL of their own. */
   customUnlocker?: boolean
-  neuralRendering?: boolean
   frameWarp?: string
 }
 
@@ -83,9 +79,8 @@ export function runtimePlan(packages: Package[], gpu: Hardware | undefined, sele
     // Streamline includes the DLSS frame generator independently of the upscaler.
     wanted.add(fg === 'dlss' ? 'streamline' : fg)
   }
-  // Whatever the launch loads must be installed, also when it only stands by for F10.
   const hook = rtx
-    ? launchHook(gpu?.arch, selected.int8, selected.generation, fg, selected.neuralRendering) : 'none'
+    ? launchHook(gpu?.arch, selected.int8, selected.generation, fg) : 'none'
   if (hook === 'int8') wanted.add('streamline').add('dlss-int8')
   if (hook === 'unlocker' && selected.unlocker) {
     wanted.add('streamline')

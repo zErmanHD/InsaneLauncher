@@ -63,7 +63,7 @@
 ## v0.1.3
 
 ### Added
-- **Game version check**: on anything but GTA VI v1.0.2.1 the mod logs `uw: invalid game version ...` and leaves the game alone. `ignore_gamever = true` patches anyway (every changed byte is still checked first).
+- **Game version check**: on anything but game build 1.0.2.1 the mod logs `uw: invalid game version ...` and leaves the game alone. `ignore_gamever = true` patches anyway (every changed byte is still checked first).
 
 ### Fixed
 - **Pause-menu map under UI scaling**: the cursor circle, icons and player marker are where they belong, follow panning, and markers are placed under the cursor.
@@ -78,7 +78,7 @@
 - On 4:3, the first tile on the pause menu's Progress tab is cut off at the left edge.
 - Some title cards and the intro cutscene are stretched on ultrawide.
 - At 7680x1080, a lighting seam shows near the right edge in some outdoor cutscenes.
-- GTA VI v1.0.2.1 only.
+- Game build 1.0.2.1 only.
 
 ## v0.1.2
 
@@ -103,7 +103,7 @@
 - Pause-menu map below 2160p: the cursor circle and icons are drawn offset and don't follow panning. A fix is in progress.
 - Some title cards and the intro cutscene are stretched on ultrawide.
 - At 7680x1080, a lighting seam shows near the right edge in some outdoor cutscenes.
-- GTA VI v1.0.2.1 only.
+- Game build 1.0.2.1 only.
 
 ## v0.1.1
 

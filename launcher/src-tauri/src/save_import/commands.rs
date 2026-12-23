@@ -70,7 +70,16 @@ pub(crate) async fn preview_save_import(
     source: PathBuf,
     data_dir: PathBuf,
 ) -> Reply<ImportPreview> {
-    read(move || preview(&source, &data_dir)).await
+    read(move || {
+        check_importable(&data_dir)?;
+        preview(&source, &data_dir)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn check_save_folder(source: PathBuf, data_dir: PathBuf) -> Reply<()> {
+    read(move || check_usable(&source, &data_dir)).await
 }
 
 #[tauri::command]

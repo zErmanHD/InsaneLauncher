@@ -62,7 +62,8 @@ fn half_grids(table: &[u8]) -> Option<[usize; 3]> {
 /// # Safety
 /// `base` is the title's mapped image with the hash `hash`; none of its threads runs yet.
 pub(super) unsafe fn full_reflections(hash: &str, base: usize) {
-    if !larp_hle::settings::full_reflections() {
+    // Raw reflections have the full grid at every level already.
+    if !larp_hle::settings::full_reflections() || larp_hle::beer::armed() {
         return;
     }
     if hash != BUILD {

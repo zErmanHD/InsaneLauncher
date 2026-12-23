@@ -58,7 +58,7 @@ pub(crate) fn host_facts(
         "installCompiler",
         "releases",
     ];
-    f.required_checks = vec!["gamefiles", "shaders", "setup"];
+    f.required_checks = vec!["gamefiles", "shaders", "shader-folder", "setup"];
     f.runner_choices = vec!["proton", "wine"];
     f.default_pins = Options::default().pins;
     f.pickers = vec![

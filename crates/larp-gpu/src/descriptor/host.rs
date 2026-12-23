@@ -1965,13 +1965,68 @@ impl HostHeap {
         true
     }
 
+    // Diagnostic worker only. Filter empty slots with the existing mirrors.
+    // Copy a live reference under the same locks as publication. Neither a
+    // driver query nor the view table lookup runs under those locks.
+    pub(super) fn alias_holders(
+        &self, ordinal: usize, heap: usize, candidates: &std::collections::HashSet<usize>,
+        report: &mut super::AliasHolders,
+    ) {
+        use std::sync::atomic::Ordering::Acquire;
+        use windows::core::Interface;
+        let mut inspect = |index: u32, title: bool| {
+            let Some(slot) = self.kept.get(index as usize) else { return };
+            let made = if title {
+                let Some(lock) = self.made.try_lock(index) else {
+                    report.busy += 1;
+                    return;
+                };
+                Some(lock)
+            } else {
+                None
+            };
+            let Ok(kept) = slot.try_lock() else {
+                report.busy += 1;
+                return;
+            };
+            let Some(entry) = kept.as_ref() else { return };
+            if !candidates.contains(&(entry.resource.as_raw() as usize)) {
+                return;
+            }
+            let resource = entry.resource.clone();
+            let key = made.as_ref().map(|m| {
+                let ready = self.made_ready[index as usize].load(Acquire);
+                if ready == m.get() { ready } else { 0 }
+            });
+            drop(kept);
+            drop(made);
+            if crate::poolheap::held_heap(&resource) == Some(heap) {
+                report.note(ordinal, index, key, |i, g| view_at(i, g).is_none());
+            }
+        };
+        for (i, (raw, _)) in self.kept_raw.iter().enumerate() {
+            let value = raw.load(Acquire);
+            if value != 0 && candidates.contains(&value) {
+                inspect(i as u32, true);
+            }
+        }
+        for (word, mask) in self.kept_dynamic.iter().enumerate() {
+            let mut bits = mask.load(Acquire);
+            while bits != 0 {
+                inspect(self.dynamic_base + word as u32 * 64 + bits.trailing_zeros(), false);
+                bits &= bits - 1;
+            }
+        }
+    }
+
     /// Only a published title slot made from an expired object view can
     /// qualify. Dynamic slots, address-only records and registry holds have
     /// independent lifetimes. The caller has drained the host queues.
     pub(super) fn unmake_reset_views(
         &self, start: u64, step: u64, keys: &std::collections::HashSet<u64>, retry: &mut std::collections::HashSet<u64>,
-    ) -> u32 {
+    ) -> (u32, u32) {
         let mut cleared = 0;
+        let mut deferred = 0;
         for (i, ready) in self.made_ready.iter().enumerate() {
             let key = ready.load(std::sync::atomic::Ordering::Acquire);
             if key == 0 || !keys.contains(&key) {
@@ -1990,6 +2045,7 @@ impl HostHeap {
                 ResetSlot::Retry => {
                     drop(made);
                     retry.insert(key);
+                    deferred += 1;
                 }
                 ResetSlot::Clear => {
                     self.clear_stale(&mut made, index);
@@ -1997,7 +2053,7 @@ impl HostHeap {
                 }
             }
         }
-        cleared
+        (cleared, deferred)
     }
 
     /// Invalidate the draw fast path before replacing the descriptor.

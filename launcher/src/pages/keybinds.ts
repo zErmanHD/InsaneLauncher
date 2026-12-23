@@ -1,5 +1,5 @@
 import { renderSubviewLink } from './settings/links'
-import { bindingConflicts, bindingKeyId } from './settings/bindings'
+import { bindingConflicts, bindingKeyId, shortcutConflict } from './settings/bindings'
 import { backendText } from '../backend-text'
 import {
   autoCenterOptions,
@@ -78,12 +78,18 @@ function formatKeyLabel(token: string): string {
 }
 
 function domKeyToToken(event: KeyboardEvent): string | null {
-  const { code, key } = event
+  const { code, key, keyCode } = event
   // Numpad and top-row digits have distinct Windows virtual keys. For
   // letters prefer the keyboard layout, with a fallback for non-Latin input.
   if (/^Numpad[0-9]$/.test(code)) return 'Num' + code.slice(6)
   if (/^Digit[0-9]$/.test(code)) return code.slice(5)
   if (/^[a-z0-9]$/i.test(key)) return key.toUpperCase()
+  // Punctuation (VK_OEM_*) moves with the layout: the key right of L is 0xBA
+  // on a US keyboard and 0xC0 on a German one. The game polls virtual keys,
+  // so record the one Windows reports; `code` only names the US position.
+  if ((keyCode >= 0xba && keyCode <= 0xc2) || (keyCode >= 0xdb && keyCode <= 0xdf) || keyCode === 0xe2) {
+    return '0x' + keyCode.toString(16).toUpperCase()
+  }
   if (/^Key[A-Z]$/.test(code)) return code.slice(3)
   const named: Record<string, string> = {
     Backspace: 'Backspace',
@@ -271,6 +277,11 @@ function commitCapturedKey(token: string): void {
   state.capturingBind = null
   const current = [...(state.bindingsState.keys[action] ?? [])]
   if (index === null && current.length && state.boot.singleKeyActions.includes(action)) {
+    views.drawSettingsTabContent()
+    return
+  }
+  if (shortcutConflict(state.values, token)) {
+    setNotice(t('That key is already in use.'), true)
     views.drawSettingsTabContent()
     return
   }

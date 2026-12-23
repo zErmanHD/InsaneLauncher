@@ -111,8 +111,15 @@ expect_proton "$steam/compatibilitytools.d/GE-Proton-custom" warn
 install_fake_proton "$steam/compatibilitytools.d/GE-Proton11-9"
 install_fake_proton "$system/GE-Proton11-15"
 expect_proton "$system/GE-Proton11-15" warn
-install_fake_proton "$system/GE-Proton11-16"
-expect_proton "$system/GE-Proton11-16"
+install_fake_proton "$steam/compatibilitytools.d/GE-Proton11-16"
+expect_proton "$steam/compatibilitytools.d/GE-Proton11-16"
+# Only a trailing numeric patch breaks a tie. Scan .2 before .10.
+install_fake_proton "$flatpak/compatibilitytools.d/GE-Proton11-16.2"
+expect_proton "$flatpak/compatibilitytools.d/GE-Proton11-16.2"
+install_fake_proton "$system/GE-Proton11-16.10"
+install_fake_proton "$system/GE-Proton11-16.11-rc"
+install_fake_proton "$system/GE-Proton11-16.12-backup"
+expect_proton "$system/GE-Proton11-16.10"
 install_fake_proton "$HOME/.steam/root/compatibilitytools.d/GE-Proton11-17"
 install_fake_proton "$steam/compatibilitytools.d/GE-Proton12-1"
 chmod -x "$steam/compatibilitytools.d/GE-Proton12-1/proton"

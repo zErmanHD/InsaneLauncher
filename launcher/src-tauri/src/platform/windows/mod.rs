@@ -6,6 +6,7 @@ pub(crate) mod dll_search;
 pub(crate) use desktop::{open, startup_error};
 pub(crate) mod checks;
 mod approval;
+mod driver_cache;
 mod dxr;
 mod launch;
 mod pagefile;

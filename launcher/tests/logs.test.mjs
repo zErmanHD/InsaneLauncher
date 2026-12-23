@@ -137,6 +137,15 @@ const crash = {
   likelyCause: 'A <fault> & a warning.', nextSteps: ['Try <one>.', 'Try two.'],
 }
 
+test('both mission cards link to Saves without offering a switch or starting a backup', () => {
+  for (const id of ['mission-call', 'mission-read']) {
+    const html = renderCrashCard({ ...crash, id })
+    assert.match(html, /data-tab="Saves"/)
+    assert.doesNotMatch(html, /data-action="mission-|saves-backup/)
+  }
+  assert.doesNotMatch(renderCrashCard(crash), /data-tab="Saves"/)
+})
+
 test('crash copy is escaped, conditional on confidence, ordered and honest about missing evidence', () => {
   const html = renderCrashCard(crash)
   assert.match(html, /A &lt;fault&gt; &amp; a warning\./)
@@ -144,6 +153,11 @@ test('crash copy is escaped, conditional on confidence, ordered and honest about
   assert.match(html, /<ol>.*Try &lt;one&gt;.*Try two\..*<\/ol>/)
   assert.match(html, /0xC0000005 · driver\.dll/)
   assert.match(renderCrashCard({ ...crash, exitCode: 1 }), /0x00000001/)
+  // The module is the fault's, so the code beside it is too.
+  const followed = renderCrashCard({ ...crash, exitCode: 0x80000003, exceptionCode: 0xc0000005 })
+  assert.match(followed, /0xC0000005 · driver\.dll/)
+  assert.doesNotMatch(followed, /0x80000003/)
+  assert.match(renderCrashCard({ ...crash, exceptionCode: null }), /0xC0000005 · driver\.dll/)
   const unknown = renderCrashCard({ ...crash, confidence: 'unknown', exitCode: null, faultingModule: null })
   assert.match(unknown, /Possible cause · A &lt;fault&gt; &amp; a warning\./)
   assert.doesNotMatch(unknown, /<code|0x|driver\.dll|null/)

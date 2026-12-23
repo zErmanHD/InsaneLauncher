@@ -95,7 +95,9 @@ pub struct LaunchOptions {
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
-    pub perf_overlay: bool,
+    // Older profiles encode Full here. Only settings.ini controls the active mode.
+    #[serde(rename = "perfOverlay", skip_serializing_if = "Option::is_none")]
+    pub legacy_perf_overlay: Option<bool>,
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
     pub auto_runtimes: bool,
@@ -109,6 +111,7 @@ pub struct LaunchOptions {
     pub allow_tearing: bool,
     pub vsync: bool,
     pub async_compute: bool,
+    pub steadier_sound: bool,
     pub weather_fix: bool,
     /// Restore missing rainfall during free roam.
     pub rain_fix: bool,
@@ -117,6 +120,8 @@ pub struct LaunchOptions {
     /// Opt-in 2 MB large OS pages for mimalloc (`MIMALLOC_ALLOW_LARGE_OS_PAGES=1`).
     pub large_pages: bool,
     pub gpu_crash_diagnostics: bool,
+    /// Light details for the runs after a graphics failure.
+    pub gpu_crash_auto: bool,
     #[serde(flatten, with = "ds_input")]
     pub ds_input: PlayStationInput,
     pub ds_triggers: bool,
@@ -143,9 +148,11 @@ impl LaunchOptions {
             spotify_radio: defaults.spotify_radio,
             gpu_profile: defaults.gpu_profile,
             auto_minimize: defaults.auto_minimize,
+            steadier_sound: defaults.steadier_sound,
             auto_runtimes: defaults.auto_runtimes,
             large_pages: defaults.large_pages,
             gpu_crash_diagnostics: defaults.gpu_crash_diagnostics,
+            gpu_crash_auto: defaults.gpu_crash_auto,
             ..self.clone()
         }
     }
@@ -163,9 +170,11 @@ impl LaunchOptions {
             spotify_radio: local.spotify_radio,
             gpu_profile: local.gpu_profile.clone(),
             auto_minimize: local.auto_minimize,
+            steadier_sound: local.steadier_sound,
             auto_runtimes: local.auto_runtimes,
             large_pages: local.large_pages,
             gpu_crash_diagnostics: local.gpu_crash_diagnostics,
+            gpu_crash_auto: local.gpu_crash_auto,
             ..self.clone()
         }
     }
@@ -189,7 +198,7 @@ impl Default for LaunchOptions {
             subrender_workers: 0,
             lazy_pipelines: false,
             prepare_mode: "full".into(),
-            perf_overlay: false,
+            legacy_perf_overlay: None,
             hide_pipeline_banner: false,
             auto_minimize: true,
             auto_runtimes: true,
@@ -202,11 +211,13 @@ impl Default for LaunchOptions {
             allow_tearing: true,
             vsync: false,
             async_compute: true,
+            steadier_sound: false,
             weather_fix: false,
             rain_fix: true,
             d16_bias: true,
             large_pages: false,
             gpu_crash_diagnostics: false,
+            gpu_crash_auto: true,
             ds_input: PlayStationInput::Auto,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
@@ -268,6 +279,36 @@ pub(crate) const LIGHTBAR_MODES: &[&str] = &["dynamic", "off", "blue", "red", "a
 pub struct SettingsProfile {
     pub launch: LaunchOptions,
     pub settings: settings::Values,
+}
+
+impl SettingsProfile {
+    // Keep one representation per snapshot. Full fits the old launcher flag
+    // exactly and Off is the default. Other choices stay in the settings map.
+    pub(crate) fn store_overlay(&mut self) -> bool {
+        if self.settings.get("perf_overlay").is_some_and(|v| v == "off") {
+            self.settings.remove("perf_overlay");
+            self.launch.legacy_perf_overlay = None;
+            return true;
+        }
+        if self.settings.get("perf_overlay").is_some_and(|v| v == "full") {
+            self.settings.remove("perf_overlay");
+            self.launch.legacy_perf_overlay = Some(true);
+            return true;
+        }
+        if self.settings.contains_key("perf_overlay") || self.launch.legacy_perf_overlay == Some(false) {
+            return self.launch.legacy_perf_overlay.take().is_some();
+        }
+        false
+    }
+
+    // Off is the default, and 0.9.0 refuses profiles carrying keys it does not know.
+    pub(crate) fn store_defaults(&mut self) -> bool {
+        if self.settings.get("raw_reflections").is_some_and(|v| v == "off") {
+            self.settings.remove("raw_reflections");
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -340,6 +381,23 @@ impl Config {
         self.launch.rain_fix = true;
         self.rain_fix_default_v090 = true;
         true
+    }
+
+    pub(crate) fn migrate_overlay(&mut self) -> bool {
+        let mut dirty = false;
+        for profile in self.profiles.values_mut() {
+            dirty |= profile.store_overlay();
+        }
+        if let Some(on) = self.launch.legacy_perf_overlay {
+            if on && let Err(error) = data_dir(&self.paths.data_dir).and_then(|dir| settings::migrate_overlay(&dir)) {
+                // Keep the old input for retry if the data folder is unavailable.
+                eprintln!("Could not migrate the performance overlay: {error:#}");
+                return dirty;
+            }
+            self.launch.legacy_perf_overlay = None;
+            dirty = true;
+        }
+        dirty
     }
 
     pub(crate) fn migrate_profiles(&mut self) -> bool {
@@ -530,8 +588,10 @@ impl Config {
                 }
                 dirty |= config.normalize_memory_budgets();
                 dirty |= config.migrate_rain_fix();
+                dirty |= config.migrate_overlay();
                 dirty |= Self::repair_launch_options(&mut config.launch, "active");
                 for (name, profile) in &mut config.profiles {
+                    dirty |= profile.store_defaults();
                     dirty |= Self::repair_launch_options(&mut profile.launch, name);
                 }
                 let migrated = config.migrate_profiles();
@@ -1108,6 +1168,32 @@ mod tests {
             assert_eq!(config.launch.game_language, "auto");
             config.validate().unwrap();
         }
+    }
+
+    #[test]
+    fn overlay_migrates_once_and_respects_active_and_inactive_ini_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.data_dir = dir.path().join("data");
+        config.launch.legacy_perf_overlay = Some(true);
+        let mut old = SettingsProfile::default();
+        old.launch.legacy_perf_overlay = Some(true);
+        config.profiles.insert("Old".into(), old.clone());
+        old.settings.insert("perf_overlay".into(), "simple".into());
+        config.profiles.insert("New".into(), old);
+        assert!(config.migrate_overlay());
+        assert_eq!(settings::load(&config.paths.data_dir).unwrap()["perf_overlay"], "full");
+        assert_eq!(config.launch.legacy_perf_overlay, None);
+        assert_eq!(config.profiles["Old"].launch.legacy_perf_overlay, Some(true));
+        assert!(!config.profiles["Old"].settings.contains_key("perf_overlay"));
+        assert_eq!(config.profiles["New"].settings["perf_overlay"], "simple");
+        assert_eq!(config.profiles["New"].launch.legacy_perf_overlay, None);
+        assert!(!config.migrate_overlay());
+        config.launch.legacy_perf_overlay = Some(true);
+        let path = settings::path(&config.paths.data_dir);
+        fs::write(&path, "perf_overlay = off ; manual\n").unwrap();
+        assert!(config.migrate_overlay());
+        assert_eq!(fs::read_to_string(path).unwrap(), "perf_overlay = off ; manual\n");
     }
 
     #[test]

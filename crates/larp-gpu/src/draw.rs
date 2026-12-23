@@ -784,6 +784,8 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+type RawBinding = (crate::rrraw::state::Token, Option<crate::rrraw::state::BootFrame>);
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -879,6 +881,8 @@ pub(crate) struct State {
     /// ([`State::note_views`]).
     #[cfg(feature = "diagnostics")]
     views: Views,
+    /// The raw reflection frame the bound dispatch runs under.
+    raw_binding: Option<Box<RawBinding>>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -960,6 +964,9 @@ pub(crate) struct State {
     /// 1-entry MRU host command signature for `execute_indirect`, avoiding
     /// 3x thread-local `RefCell` scans per indirect draw.
     last_sig: (u32, u32, Option<CachedSig>),
+    /// `LARP_MESH_DRAIN`: the host list and its dispatches since the last
+    /// drain (`crate::meshdrain`).
+    mesh_drained: (u64, u32),
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -7139,6 +7146,7 @@ impl State {
             quad_unused,
             #[cfg(feature = "diagnostics")]
             views,
+            raw_binding,
             host_pipeline,
             host_roots,
             sent: _,
@@ -7169,6 +7177,7 @@ impl State {
             place_slab,
             last_staged_heap,
             last_sig,
+            mesh_drained,
             tables_gone,
             upload_blocks,
             part,
@@ -7256,6 +7265,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         views.reuse();
+        *raw_binding = None;
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
@@ -7289,6 +7299,7 @@ impl State {
         place_slab.clear();
         *last_staged_heap = (0, None);
         *last_sig = (0, 0, None);
+        *mesh_drained = (0, 0);
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -7414,6 +7425,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             // What the host list has.
+            raw_binding: _,
             host_pipeline: _,
             host_roots: _,
             sent: _,
@@ -7445,6 +7457,7 @@ impl State {
             place_slab: _,
             last_staged_heap: _,
             last_sig: _,
+            mesh_drained: _,
             tables_gone: _,
             upload_blocks: _,
             part: _,
@@ -8832,7 +8845,9 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        let token = if compute && crate::rrraw::armed() { self.raw_bind_token(p) } else { crate::rrraw::state::Token::STOCK };
+        let pso = p.bound_pso(token);
+        if self.host_pipeline != pso.as_raw() as usize {
             let list_id = list.id();
             if self.kept_list != list_id {
                 self.kept_list = list_id;
@@ -8843,7 +8858,7 @@ impl State {
             // SAFETY: an open list and a live pipeline. A PSO's first bind is
             // not run on two threads at once (`FirstBind`, #2624).
             let set_pipeline = || {
-                p.first_bind.run(p.pso.as_raw() as usize, || unsafe { l.SetPipelineState(&p.pso) })
+                p.first_bind.run(pso.as_raw() as usize, || unsafe { l.SetPipelineState(pso) })
             };
             if let Some(trace) = &p.bind_trace {
                 let (bind, elapsed_us) = if compute {
@@ -8867,12 +8882,16 @@ impl State {
             } else {
                 set_pipeline();
             }
-            self.host_pipeline = p.pso.as_raw() as usize;
+            self.host_pipeline = pso.as_raw() as usize;
             if self.noted_pipelines.insert(self.host_pipeline) {
                 list.used_pipeline(&p.name);
             }
             // The title may release the pipeline before it submits the list.
-            self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+            if std::ptr::eq(pso, &p.pso) {
+                self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+            } else {
+                list.keep(pso);
+            }
         }
         // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
         // across all stages (VS/MS + PS) instead of repeating it 2-3 times per draw.
@@ -10366,7 +10385,7 @@ impl State {
     /// Runs a dispatch on the host. `threads`: x, y and z count threads
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
-    pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+    pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool, rr_frame: u64) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -10412,7 +10431,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.observe_rr_dispatch(p);
+        self.observe_rr_dispatch(list, p, rr_frame);
         let asked = [x, y, z];
         let groups = if threads { groups_of(p, asked) } else { asked };
         let ([x, y, z], clamped) = clamp_direct_dispatch(groups, p.group_base.is_some());
@@ -10472,7 +10491,91 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
+        if x != 0 && y != 0 && z != 0 {
+            if crate::rrraw::armed() {
+                self.raw_dispatched(list, p);
+            } else if crate::rrraw::state::watching() {
+                Self::raw_watched(list, p);
+            }
+        }
         self.after_dispatch(list, p);
+    }
+
+    /// Raw reflections ended: whether the title's own filter runs again.
+    #[cold]
+    fn raw_watched(list: &HostList, p: &HostPipeline) {
+        if let Some(program) = p.raw_program().filter(|&program| crate::rrraw::state::watched(program)) {
+            crate::rrraw::state::filter_ran(list, program);
+        }
+    }
+
+    /// Every texture view the programs of `p` have bound, for the raw reflection passes.
+    fn raw_title_views<'a>(&'a self, compute: bool, p: &'a HostPipeline) -> impl Iterator<Item = View> + 'a {
+        p.stages.iter()
+            .flat_map(|stage| &stage.translated().used)
+            .filter(|used| used.root == RootType::Table && matches!(used.kind, ResourceType::Srv | ResourceType::Uav))
+            .filter_map(move |used| self.raw_title_view(compute, usize::from(used.slot), u64::from(used.table_offset_dwords)))
+    }
+
+    /// The view the title has at a table's entry, for the raw reflection passes.
+    fn raw_title_view(&self, compute: bool, slot: usize, dwords: u64) -> Option<View> {
+        let &Root::Table(base) = self.roots_ref(compute).get(slot)? else { return None };
+        let handle = base.checked_add(dwords.checked_mul(4)?)?;
+        self.heap_of(handle)?;
+        let view = crate::descriptor::view(handle)?;
+        Some(crate::descriptor::host::placed_texture(&view).unwrap_or(view))
+    }
+
+    #[cold]
+    fn raw_bind_token(&mut self, p: &HostPipeline) -> crate::rrraw::state::Token {
+        use crate::rrraw::state::{self, Token};
+        let Some(program) = p.raw_program().filter(|&program| state::role_of(program).is_some()) else {
+            self.raw_binding = None;
+            return Token::STOCK;
+        };
+        let boot = state::boot_frame();
+        let token = if state::program_bit(program) == 0 {
+            Token::STOCK
+        } else {
+            boot.map_or_else(
+                || crate::rrraw::bind_token(program, &|slot, dwords| self.raw_title_view(true, slot, dwords)),
+                |frame| frame.token,
+            )
+        };
+        if let Some(raw) = &p.raw
+            && program == state::CULL
+            && let Some(keep) = state::keep_asked()
+        {
+            raw.make(&p.stages[0], &p.root, keep);
+        }
+        self.raw_binding = Some(Box::new((token, boot)));
+        token
+    }
+
+    #[cold]
+    fn raw_dispatched(&mut self, list: &HostList, p: &HostPipeline) {
+        let (Some(program), Some(binding)) = (p.raw_program(), self.raw_binding.take()) else { return };
+        let (token, boot) = *binding;
+        if crate::rrraw::state::program_bit(program) != 0 {
+            p.raw_executed(list, program, token, boot, self.host_pipeline);
+        }
+        let foreign = crate::rrraw::behind_program(self.raw_title_views(true, p), || {
+            crate::rrraw::dispatched(list, program, &|slot, dwords| self.raw_title_view(true, slot, dwords), boot)
+        });
+        if foreign {
+            self.after_foreign(list);
+        }
+    }
+
+    #[cold]
+    fn raw_trace_drawn(&self, list: &HostList) {
+        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else { return };
+        if crate::rrraw::trace_stages(p.raw_programs()) {
+            let viewport = self.viewports.first().map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height]);
+            crate::rrraw::behind_program(self.raw_title_views(false, p), || {
+                crate::rrraw::trace_drawn(list, viewport, &|slot, dwords| self.raw_title_view(false, slot, dwords));
+            });
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -11272,6 +11375,18 @@ impl State {
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, true).is_some();
         if ran {
+            // `LARP_MESH_DRAIN`: a listed program's dispatches have the pipe
+            // drained between them.
+            // Before the program's marker, so that a report of a stop finds the
+            // marker right before the dispatch.
+            if crate::meshdrain::on()
+                && let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
+            {
+                let hashes = p.stages.iter().map(|s| s.shader.hash.as_str());
+                // Barriers kept back would otherwise land behind the marker.
+                list.flush_pending_barriers();
+                crate::meshdrain::before(list, &mut self.mesh_drained, hashes);
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
             #[cfg(not(feature = "diagnostics"))]
@@ -11354,6 +11469,17 @@ impl State {
             .collect()
     }
 
+    /// The title range of the constants a compute root table names.
+    fn constants_at(&self, slot: u8, table_offset_dwords: u32) -> Option<(u64, u32)> {
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return None;
+        };
+        match crate::descriptor::view(table + u64::from(table_offset_dwords) * 4)? {
+            View::Constant(address, size) => Some((address, size)),
+            _ => None,
+        }
+    }
+
     fn resolve_table_resource(
         &self,
         compute: bool,
@@ -11371,24 +11497,56 @@ impl State {
         }
     }
 
-    fn observe_rr_dispatch(&self, p: &HostPipeline) {
-        let regeneration = crate::rayregen::active();
-        if !crate::rr::ready() && !regeneration {
+    fn observe_rr_dispatch(&self, list: &HostList, p: &HostPipeline, rr_frame: u64) {
+        if crate::rayregen::active() {
+            if p.indirect.rr_view {
+                let words = self.probe_view_words(true, 1, 152, 0, 120);
+                if !words.is_empty() {
+                    crate::rayregen::note_view(&words);
+                }
+            }
+            if p.indirect.rr_hit_distance
+                && let Some(resource) = self.resolve_table_resource(true, 1, 56)
+            {
+                crate::rayregen::note_hit_distance(resource);
+            }
+        }
+        if rr_frame == 0 || !crate::rr::ready() {
             return;
         }
         if p.indirect.rr_view {
             let words = self.probe_view_words(true, 1, 152, 0, 120);
             if !words.is_empty() {
-                crate::rr::note_view(&words);
+                crate::rr::note_view(&words, rr_frame);
             }
         }
-        if p.indirect.rr_hit_distance
+        if (p.indirect.rr_view || p.indirect.water_resolve || p.indirect.rr_water_fallback || p.indirect.rr_water)
+            && crate::rr::hit::enabled() && crate::dlss::upscaler() == crate::dlss::DLSS
+        {
+            use crate::rr::hit::{self, Source};
+            if p.indirect.rr_water {
+                hit::water_prepass(rr_frame, self.resolve_table_resource(true, 1, 120));
+            } else {
+                let (kind, source) = if p.indirect.rr_view {
+                    (Source::Scene, self.resolve_table_resource(true, 1, 16))
+                } else {
+                    // Water does not necessarily occupy the opaque resolve's
+                    // slot. Only accept a read of the ray prepass output.
+                    let source = hit::water_source(rr_frame).filter(|&resource| {
+                        p.stages.iter().any(|s| s.translated().used.iter().any(|u| {
+                            u.kind == ResourceType::Srv && u.root == RootType::Table && u.slot == 1
+                                && self.resolve_table_resource(true, 1, u.table_offset_dwords) == Some(resource)
+                        }))
+                    });
+                    (if p.indirect.water_resolve { Source::Water } else { Source::WaterFallback }, source)
+                };
+                hit::keep(list, rr_frame, kind, source, self.constants_at(0, 1032));
+            }
+        }
+        if p.indirect.rr_hit_distance && !crate::rr::hit::enabled()
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
-            crate::rr::note_hit_distance(resource);
-            if regeneration {
-                crate::rayregen::note_hit_distance(resource);
-            }
+            crate::rr::note_hit_distance(resource, rr_frame);
         }
     }
 
@@ -11415,11 +11573,11 @@ impl State {
 
     /// Right after an indirect dispatch of `p` (the title makes no other of it): the water its ray
     /// prepass read goes to Ray Reconstruction's guides ([`crate::rr::water`]).
-    fn keep_rr_water(&mut self, list: &HostList, p: &HostPipeline) {
+    fn keep_rr_water(&mut self, list: &HostList, p: &HostPipeline, rr_frame: u64) {
         if p.indirect.rr_water
             && crate::rr::wants_water()
             && let Some(bound) = self.rr_water_bound()
-            && crate::rr::water::keep(list, bound)
+            && crate::rr::water::keep(list, bound, rr_frame)
         {
             self.after_foreign(list);
         }
@@ -15430,6 +15588,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             inc_drawn();
+            if crate::rrraw::armed() && vertices == 3 && instances == 1 {
+                self.raw_trace_drawn(list);
+            }
         }
         self.queried(list, ran);
         if !ran {
@@ -15746,6 +15907,7 @@ impl State {
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         records: crate::indirect::Records,
+        rr_frame: u64,
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -15846,6 +16008,7 @@ impl State {
             expand_rects,
             &args,
             counter.as_ref().map(|(s, at)| (&**s, *at)),
+            rr_frame,
         );
         if let IndirectShadow::Pinned(pin) = args {
             self.indirect_args_pin = Some(pin);
@@ -15866,6 +16029,7 @@ impl State {
         expand_rects: bool,
         args: &Arc<crate::shadow::Shadow>,
         counter: Option<(&Arc<crate::shadow::Shadow>, u64)>,
+        rr_frame: u64,
     ) -> bool {
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -16037,6 +16201,26 @@ impl State {
             setup_failed("no host signature");
             return false;
         }
+        // Whether the card will find anything to do in it, from what it runs. A pipeline of its
+        // own, so ahead of the title's.
+        let raw_program = (kind == DISPATCH && (crate::rrraw::armed() || crate::rrraw::state::watching()))
+            .then(|| p.raw_program()).flatten();
+        let raw_gate = raw_program.and_then(|program| {
+            let (stride, records) = match parts {
+                Some(_) => (crate::indirect::PART_BYTES as u32, active_parts),
+                None => (exec_stride, max),
+            };
+            crate::rrraw::indirect::gate(list, program, &crate::rrraw::indirect::Asked {
+                args: (bounded, at),
+                stride,
+                records,
+                count: counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+            })
+        });
+        if matches!(raw_gate, Some(Ok(_))) {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
         let sig_kind = if parts.is_some() { DISPATCH } else { exec_kind };
         let sig_stride = if parts.is_some() { crate::indirect::PART_BYTES as u32 } else { exec_stride };
         if self.last_sig.2.is_none() || self.last_sig.0 != sig_kind || self.last_sig.1 != sig_stride {
@@ -16075,7 +16259,7 @@ impl State {
             self.counted.last_indirect = Some(current);
         }
         if exec_kind == DISPATCH {
-            self.observe_rr_dispatch(p);
+            self.observe_rr_dispatch(list, p, rr_frame);
         }
         // Only buffer-storing or replaced pipelines can modify buffers read by
         // subsequent draws. For graphics/mesh draws `bind` already bumped
@@ -16091,6 +16275,12 @@ impl State {
             self.clamp_run = run;
         }
         list.note_gpu_work();
+        // `LARP_MESH_DRAIN`: the pipe drained between a listed program's
+        // executions too.
+        if exec_kind == MESH && parts.is_none() && crate::meshdrain::on() {
+            let hashes = p.stages.iter().map(|s| s.shader.hash.as_str());
+            crate::meshdrain::before_indirect(list, &mut self.mesh_drained, hashes, max);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -16143,14 +16333,13 @@ impl State {
                 self.sent.forget(true, param);
             }
         } else {
+            let count = match &raw_gate {
+                Some(Ok(gate)) => Some(gate.count()),
+                _ => counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+            };
             unsafe {
                 list.list.ExecuteIndirect(
-                    signature,
-                    max,
-                    bounded,
-                    at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    signature, max, bounded, at, count.map(|(buffer, _)| buffer), count.map_or(0, |(_, at)| at),
                 )
             }
         }
@@ -16163,7 +16352,23 @@ impl State {
         if kind == DISPATCH {
             inc_dispatched();
             self.after_dispatch(list, p);
-            self.keep_rr_water(list, p);
+            if crate::rrraw::armed() {
+                match raw_gate {
+                    Some(Ok(gate)) => gate.run(list, || self.raw_dispatched(list, p)),
+                    Some(Err(why)) => {
+                        if let Some((_, Some(frame))) = self.raw_binding.take().map(|b| *b) {
+                            crate::rrraw::state::boot_refused(list, frame, why);
+                        }
+                    }
+                    None => self.raw_binding = None,
+                }
+            } else if crate::rrraw::state::watching()
+                // Without it nothing says that it had anything to do.
+                && let Some(Ok(gate)) = raw_gate
+            {
+                gate.run(list, || Self::raw_watched(list, p));
+            }
+            self.keep_rr_water(list, p, rr_frame);
         } else {
             inc_drawn();
         }

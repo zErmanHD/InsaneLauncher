@@ -80,6 +80,12 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
 }
 
+/// Whether `LARP_MIP_BIAS` is a number that moves every sampler. `auto` and
+/// `auto-soft` add nothing to one that has the title's upscaler bias.
+pub(crate) fn by_hand() -> bool {
+    matches!(mode(), Mode::Offset(v) if v != 0.0)
+}
+
 /// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`
 /// and `auto-soft`. Pass `Some(render_width / display_width)` while an
 /// upscaler is active, or `None` when off.

@@ -278,7 +278,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
-    // Check if GTA VI's own `look_pull` disabled camera look on this block:
+    // Check if the game's own `look_pull` disabled camera look on this block:
     // `0x140a050a6` zeroes heading/pitch when `[block + 0x34c] == 0`, and
     // `0x140e4e51a`/`0x140e4e52c` multiply heading/pitch by `[block + 0x20..+0x28]`
     // and `[block + 0x30..+0x38]`. When disabled, never inject 1:1 mouse deltas
@@ -553,7 +553,9 @@ unsafe extern "system" fn raw_wndproc(
 ) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
     if msg == WM_INPUT && captured() {
-        raw_input(lparam);
+        static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let drain = *BATCH.get_or_init(|| std::env::var("LARP_MOUSE_RAW_BATCH").is_ok_and(|v| v.trim() == "1"));
+        raw_input(lparam, drain);
     }
     // SAFETY: Win32 requires DefWindowProcW on WM_INPUT so the system frees the input buffer.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1044,7 +1046,7 @@ pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) 
         register_raw(hwnd);
     }
     if message == WM_INPUT && captured() {
-        raw_input(lparam);
+        raw_input(lparam, false);
     }
 }
 
@@ -1060,46 +1062,131 @@ fn register_raw(hwnd: *mut std::ffi::c_void) {
     }
 }
 
-fn raw_input(lparam: isize) {
-    use windows_sys::Win32::UI::Input::{
-        GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
-    };
-    let mut buf = [0u64; 8];
-    let mut size = size_of_val(&buf) as u32;
-    // SAFETY: a buffer as large as a mouse's RAWINPUT (48 bytes on x64).
-    let read = unsafe {
-        GetRawInputData(lparam as HRAWINPUT, RID_INPUT, buf.as_mut_ptr().cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32)
-    };
-    if read == u32::MAX || (read as usize) < size_of::<RAWINPUTHEADER>() {
-        return;
-    }
-    // SAFETY: aligned, and at least the header was read.
-    let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
-    if raw.header.dwType != RIM_TYPEMOUSE {
-        return;
-    }
-    // SAFETY: a mouse's input.
-    let mouse = unsafe { &raw.data.mouse };
-    // Relative motion only (a tablet's absolute positions are left out).
-    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
-        if mouse.lLastX != 0 || mouse.lLastY != 0 {
-            crate::vehicle::note_mouse_motion();
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct MouseBatch {
+    dx: i32,
+    dy: i32,
+    /// Any packet moved the mouse.
+    moved: bool,
+    /// Any single packet moved at least 4 counts (switches prompts to keyboard/mouse).
+    loud: bool,
+}
+
+impl MouseBatch {
+    fn add(&mut self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
         }
+        self.moved = true;
         // Require at least 4 raw counts in a single packet so nudging the desk
         // does not switch live prompts back to keyboard/mouse.
-        if mouse.lLastX.saturating_abs().saturating_add(mouse.lLastY.saturating_abs()) >= 4 {
+        if dx.saturating_abs().saturating_add(dy.saturating_abs()) >= 4 {
+            self.loud = true;
+        }
+        // Same wrapping sum as AtomicPair::add would have produced per packet.
+        self.dx = self.dx.wrapping_add(dx);
+        self.dy = self.dy.wrapping_add(dy);
+    }
+
+    fn apply(self) {
+        if !self.moved || !captured() {
+            return;
+        }
+        crate::vehicle::note_mouse_motion();
+        if self.loud {
             crate::modules::gameinput::note_input(crate::modules::gameinput::LastInput::KeyboardMouse);
         }
         if STICK_ROUTED.load(Ordering::Relaxed) {
-            STICK_DELTA.add(mouse.lLastX, mouse.lLastY);
+            STICK_DELTA.add(self.dx, self.dy);
         } else {
             // Serialize the pair of writes with the drain in take_delta.
-            let _guard = larp_gpu::framewarp::active()
-                .then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
-            RAW_DELTA.add(mouse.lLastX, mouse.lLastY, now_us());
-            larp_gpu::framewarp::record_mouse_counts(mouse.lLastX, mouse.lLastY);
+            let _guard = larp_gpu::framewarp::active().then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
+            if self.dx == 0 && self.dy == 0 {
+                // Opposing packets still count as recent motion for a slow frame.
+                RAW_DELTA.last_motion_us.store(now_us(), Ordering::Relaxed);
+            } else {
+                RAW_DELTA.add(self.dx, self.dy, now_us());
+            }
+            larp_gpu::framewarp::record_mouse_counts(self.dx, self.dy);
         }
     }
+}
+
+/// Decode one record without treating a short keyboard or HID packet as RAWINPUT.
+fn add_raw_packet(batch: &mut MouseBatch, bytes: &[u8]) -> Option<usize> {
+    use windows_sys::Win32::UI::Input::{MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RAWMOUSE, RIM_TYPEMOUSE};
+    let header = bytes.get(..size_of::<RAWINPUTHEADER>())?;
+    // SAFETY: complete header, unaligned loads, no borrowed union fields.
+    let header = unsafe { header.as_ptr().cast::<RAWINPUTHEADER>().read_unaligned() };
+    let len = header.dwSize as usize;
+    if len < size_of::<RAWINPUTHEADER>() || len > bytes.len() {
+        return None;
+    }
+    if header.dwType == RIM_TYPEMOUSE {
+        let offset = std::mem::offset_of!(RAWINPUT, data);
+        let payload = bytes[..len].get(offset..offset + size_of::<RAWMOUSE>())?;
+        // SAFETY: this mouse record includes the entire RAWMOUSE payload.
+        let mouse = unsafe { payload.as_ptr().cast::<RAWMOUSE>().read_unaligned() };
+        if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
+            batch.add(mouse.lLastX, mouse.lLastY);
+        }
+    }
+    Some(len)
+}
+
+// The return value counts records. The size parameter supplies capacity and
+// need not describe the bytes written on a successful call.
+fn add_raw_records(batch: &mut MouseBatch, mut bytes: &[u8], count: u32) -> Option<()> {
+    for _ in 0..count {
+        let len = add_raw_packet(batch, bytes)?;
+        bytes = bytes.get(len.next_multiple_of(8)..)?;
+    }
+    Some(())
+}
+
+/// Only the dedicated mouse window owns every raw message on its thread.
+/// Bound the work per wake so focus changes and the reclaim timer get a turn.
+fn drain_raw_buffer(batch: &mut MouseBatch) {
+    use windows_sys::Win32::UI::Input::{GetRawInputBuffer, RAWINPUTHEADER};
+    #[repr(align(8))]
+    struct Buffer([u8; 64 * 48]);
+    let mut buf = Buffer([0; 64 * 48]);
+    for _ in 0..4 {
+        if !captured() {
+            return;
+        }
+        let mut size = buf.0.len() as u32;
+        // SAFETY: aligned storage for the supplied byte capacity.
+        let count = unsafe {
+            GetRawInputBuffer(buf.0.as_mut_ptr().cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32)
+        };
+        if count == 0 || count == u32::MAX {
+            return;
+        }
+        if add_raw_records(batch, &buf.0, count).is_none() {
+            return;
+        }
+    }
+}
+
+fn raw_input(lparam: isize, drain: bool) {
+    use windows_sys::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUTHEADER, RID_INPUT};
+    #[repr(align(8))]
+    struct Packet([u8; 64]);
+    let mut buf = Packet([0; 64]);
+    let mut size = buf.0.len() as u32;
+    // SAFETY: aligned storage and the handle passed with this WM_INPUT.
+    let read = unsafe {
+        GetRawInputData(lparam as HRAWINPUT, RID_INPUT, buf.0.as_mut_ptr().cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32)
+    };
+    let mut batch = MouseBatch::default();
+    if let Some(bytes) = buf.0.get(..read as usize) {
+        let _ = add_raw_packet(&mut batch, bytes);
+    }
+    if drain {
+        drain_raw_buffer(&mut batch);
+    }
+    batch.apply();
 }
 
 /// Whether a HUD component of `hash` shows, in the HUD manager's sorted
@@ -2090,7 +2177,68 @@ unsafe fn install_menus(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicPair, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
+    use super::{AtomicPair, MouseBatch, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
+
+    #[test]
+    fn mouse_batch_sums_like_per_packet_adds() {
+        let packets = [(1, 0), (0, -1), (0, 0), (2, 1), (-3, 0), (i32::MAX, 0), (5, 0)];
+        let per_packet = AtomicPair::new();
+        let mut batch = MouseBatch::default();
+        for (dx, dy) in packets {
+            per_packet.add(dx, dy);
+            batch.add(dx, dy);
+        }
+        assert_eq!((batch.dx, batch.dy), per_packet.take());
+        assert!(batch.moved && batch.loud);
+
+        // Small packets alone never count as a deliberate move.
+        let mut quiet = MouseBatch::default();
+        for _ in 0..100 {
+            quiet.add(1, 1);
+        }
+        assert_eq!((quiet.dx, quiet.dy, quiet.moved, quiet.loud), (100, 100, true, false));
+        assert!(!MouseBatch::default().moved);
+    }
+
+    #[test]
+    fn mouse_records_must_fit_both_reported_and_available_bytes() {
+        use windows_sys::Win32::UI::Input::{RAWINPUT, RAWINPUTHEADER, RAWMOUSE, RIM_TYPEMOUSE};
+        let mut batch = MouseBatch::default();
+        let mut bytes = [0u8; size_of::<RAWINPUT>()];
+        let len = bytes.len();
+        let start = std::mem::offset_of!(RAWINPUT, data);
+        let x = start + std::mem::offset_of!(RAWMOUSE, lLastX);
+        bytes[..4].copy_from_slice(&RIM_TYPEMOUSE.to_ne_bytes());
+        bytes[x..x + 4].copy_from_slice(&4i32.to_ne_bytes());
+        for invalid in [0, size_of::<RAWINPUTHEADER>(), start + size_of::<RAWMOUSE>() - 1, len + 1] {
+            bytes[4..8].copy_from_slice(&(invalid as u32).to_ne_bytes());
+            assert_eq!(super::add_raw_packet(&mut batch, &bytes), None);
+        }
+        bytes[4..8].copy_from_slice(&(len as u32).to_ne_bytes());
+        assert_eq!(super::add_raw_packet(&mut batch, &bytes[..7]), None);
+        assert_eq!(super::add_raw_packet(&mut batch, &bytes[..len - 1]), None);
+        assert!(!batch.moved);
+        assert_eq!(super::add_raw_packet(&mut batch, &bytes), Some(len));
+        assert_eq!(batch.dx, 4);
+        batch.add(-4, 0);
+        assert_eq!((batch.dx, batch.dy, batch.moved, batch.loud), (0, 0, true, true));
+    }
+
+    #[test]
+    fn buffered_mouse_respects_record_count_and_storage_bounds() {
+        use windows_sys::Win32::UI::Input::{RAWINPUT, RAWMOUSE, RIM_TYPEMOUSE};
+        let mut packet = [0u8; size_of::<RAWINPUT>().next_multiple_of(8)];
+        let x = std::mem::offset_of!(RAWINPUT, data) + std::mem::offset_of!(RAWMOUSE, lLastX);
+        packet[..4].copy_from_slice(&RIM_TYPEMOUSE.to_ne_bytes());
+        packet[4..8].copy_from_slice(&(size_of::<RAWINPUT>() as u32).to_ne_bytes());
+        packet[x..x + 4].copy_from_slice(&3i32.to_ne_bytes());
+        let storage = packet.repeat(2);
+        for (count, result, dx) in [(0, Some(()), 0), (1, Some(()), 3), (2, Some(()), 6), (3, None, 6)] {
+            let mut batch = MouseBatch::default();
+            assert_eq!(super::add_raw_records(&mut batch, &storage, count), result);
+            assert_eq!(batch.dx, dx);
+        }
+    }
 
     #[test]
     fn pad_needs_clear_screens_even_without_mouse_hooks() {

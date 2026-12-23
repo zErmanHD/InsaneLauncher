@@ -61,6 +61,7 @@ pub mod framewarp;
 pub mod nr;
 pub mod rr;
 pub mod rayregen;
+pub mod rrraw;
 pub(crate) mod mip_bias;
 pub mod ffx;
 pub mod fsr;
@@ -94,6 +95,8 @@ pub mod frame;
 pub mod hdr;
 mod finals;
 pub mod cardzones;
+/// The graphics pipe drained between listed mesh programs' dispatches.
+mod meshdrain;
 mod fillclose;
 mod formatviews;
 mod hairtables;
@@ -124,12 +127,14 @@ mod renderopt;
 mod rt;
 mod sampler;
 pub use sampler::{
-    ask_aniso16, ask_texture_sharpness, parse_texture_sharpness, sampler_options, with_asked_samplers,
+    ask_aniso16, ask_manual_mip_bias, ask_texture_sharpness, parse_texture_sharpness, sampler_options,
+    upscaler_bias_is_whole, with_asked_samplers,
 };
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
+mod ram;
 mod shadow;
 mod safecopy;
 mod staging;
@@ -147,6 +152,7 @@ mod texture;
 mod titleviews;
 mod planes;
 mod stall;
+pub use stall::{disk_read, notices_from, settings_applied};
 #[cfg(feature = "diagnostics")]
 pub use stall::ticks;
 pub mod streamed;
@@ -163,7 +169,7 @@ mod writers;
 pub use draw::world_drawn_for;
 pub use heaps::on_ram_pressure;
 pub use host::{
-    alt_enter, ask_display_mode, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
+    alt_enter, ask_display_mode, card_wait_standing, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
     require_gameplay_device, set_frame_threads, window_input,
 };

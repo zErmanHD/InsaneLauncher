@@ -52,6 +52,8 @@ test('saving a Rain Fix opt-out retains the one-time upgrade marker', async () =
 
 test('changing Default forks on launch or INI edits, leaving global settings and the DLL alone', async () => {
   const launch = fixture()
+  launch.boot.defaultLaunch.steadierSound = false
+  launch.config.launch.steadierSound = true
   launch.config.launch.mfgUnlocker = 'local.dll'
   await launch.saveConfig()
   assert.equal(launch.config.activeProfile, 'Default')

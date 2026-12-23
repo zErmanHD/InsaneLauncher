@@ -509,7 +509,7 @@ fn read_aligned(reader: &std::fs::File, out: &mut [u8], offset: u64) -> Option<(
     let pad = bytes.as_ptr().align_offset(ALIGN);
     let aligned = bytes.get_mut(pad..pad.checked_add(span)?)?;
     // EOF may cut off padding, but never publish a partial record.
-    if reader.seek_read(aligned, start).ok()? < end {
+    if super::shield::file_read(|| reader.seek_read(aligned, start)).ok()? < end {
         return None;
     }
     out.copy_from_slice(&aligned[skip..end]);

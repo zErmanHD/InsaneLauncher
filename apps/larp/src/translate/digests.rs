@@ -17,6 +17,23 @@ use std::sync::{
 
 static FIXTURE: OnceLock<(String, u32, u32, bool)> = OnceLock::new();
 
+// A program may have multiple forms and retries on different workers.
+pub(super) fn report_placement_skip() {
+    static REPORTED: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
+    if let Some((hash, reason)) = emit::take_placement_skip()
+        && lock(REPORTED.get_or_init(Default::default)).insert(hash)
+    {
+        match reason {
+            emit::PlacementSkip::LoopLimit => {
+                eprintln!("shader {hash:016x}: skipped value placement (more than 64 loops)");
+            }
+            emit::PlacementSkip::Pressure { before, after } => {
+                eprintln!("shader {hash:016x}: rolled back value placement (peak live scalars {before} -> {after})");
+            }
+        }
+    }
+}
+
 pub(crate) fn publish(profile: &str) -> Result<()> {
     let selected = larp_gpu::TranslationProfile::parse(profile).context("unknown translation profile")?;
     for name in emit::key::EMULATION {
@@ -214,6 +231,7 @@ fn observe(
     c: &[u8],
     full: [u8; 32],
     promoted_only: bool,
+    check_placement: bool,
     validator: &mut Option<Validator>,
     prior: &Fingerprints,
     details: &mut BTreeMap<String, String>,
@@ -227,10 +245,26 @@ fn observe(
                 Form::Quad | Form::QuadLean => emit::translate_quad_masked(c),
                 _ => emit::translate(c),
             };
-            let shader = emit::with_postfx_strips(emit::Strips::default(), || match form {
+            let run = || emit::with_postfx_strips(emit::Strips::default(), || match form {
                 Form::BaseLean | Form::QuadLean => emit::with_promote_cbvs_disabled(translate),
                 _ => translate(),
             });
+            let shader = if check_placement {
+                let (shader, checks) = emit::audit_placement(run);
+                for (attempt, result) in checks.into_iter().enumerate() {
+                    let verdict = match (result, &shader) {
+                        (Err(reason), _) => format!("undecided: {reason}"),
+                        (_, Err(err)) => format!("undecided: translation failed: {err}"),
+                        (Ok(()), Ok(_)) => "equivalent".to_owned(),
+                    };
+                    let id = emit::key::short(&full);
+                    details.insert(format!("placement.{id:016x}.{}.{attempt}", form.name()), verdict);
+                }
+                shader
+            } else {
+                run()
+            };
+            report_placement_skip();
             let live_fallback = emit::live_quads_fell_back().is_some();
             let mut row = Observation {
                 full,
@@ -284,16 +318,17 @@ pub(crate) struct CollectOptions<'a> {
     pub validated_cache: Option<&'a Path>,
     pub validate: bool,
     pub jobs: usize,
+    pub check_placement: bool,
     pub promoted_only: bool,
     pub reverse: bool,
 }
 
 pub(crate) fn collect(paths: &[PathBuf], validate: bool, jobs: usize) -> Result<Inventory> {
-    collect_with(paths, CollectOptions { validate, jobs, promoted_only: false, reverse: false, validated_cache: None })
+    collect_with(paths, CollectOptions { validate, jobs, promoted_only: false, reverse: false, validated_cache: None, check_placement: false })
 }
 
 pub(crate) fn collect_with(paths: &[PathBuf], options: CollectOptions) -> Result<Inventory> {
-    let CollectOptions { validate, jobs, promoted_only, reverse, validated_cache } = options;
+    let CollectOptions { validate, jobs, promoted_only, reverse, validated_cache, check_placement } = options;
     ensure!(validated_cache.is_none() || (validate && promoted_only && !reverse), "invalid validation cache mode");
     ensure!(jobs > 0, "jobs must be positive");
     let (profile, vendor, device, wine) = FIXTURE.get().context("missing profile")?;
@@ -372,7 +407,7 @@ pub(crate) fn collect_with(paths: &[PathBuf], options: CollectOptions) -> Result
                         }
                     }
                     let observed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        observe(&c, full, promoted_only, &mut validator, &prior_validation, &mut details)
+                        observe(&c, full, promoted_only, check_placement, &mut validator, &prior_validation, &mut details)
                     }))
                     .map_err(|_| anyhow::anyhow!("translator panic for {}", hex(full)))?;
                     batch.extend(observed);
@@ -449,12 +484,15 @@ pub(crate) fn run(paths: Vec<PathBuf>, out: &Path, profile: &str, options: Colle
     ensure!(options.jobs > 0, "jobs must be positive");
     let paths = crate::default_paths(paths)?;
     publish(profile)?;
-    let inventory = if options.promoted_only || options.reverse {
+    let inventory = if options.check_placement || options.promoted_only || options.reverse {
         collect_with(&paths, options)?
     } else {
         collect(&paths, options.validate, options.jobs)?
     };
     inventory.write(out)?;
+    if options.check_placement {
+        check_placements(profile, &inventory.meta.details)?;
+    }
     ensure!(
         !inventory.rows.iter().any(|r| r.validation == Validation::Fail),
         "DXIL validation failed"
@@ -462,9 +500,34 @@ pub(crate) fn run(paths: Vec<PathBuf>, out: &Path, profile: &str, options: Colle
     Ok(())
 }
 
+fn check_placements(profile: &str, details: &BTreeMap<String, String>) -> Result<()> {
+    let mut total = 0;
+    let mut undecided = 0;
+    for (key, verdict) in details {
+        if let Some(program) = key.strip_prefix("placement.") {
+            eprintln!("{profile} {program}: {verdict}");
+            total += 1;
+            undecided += usize::from(verdict != "equivalent");
+        }
+    }
+    ensure!(total > 0, "{profile}: no retained placements to compare");
+    ensure!(undecided == 0, "{profile}: {undecided} of {total} placement checks undecided");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn placement_check_rejects_empty_or_partially_decided_results() {
+        let mut details = BTreeMap::new();
+        assert!(check_placements("amd", &details).is_err());
+        details.insert("placement.a.base.0".into(), "equivalent".into());
+        assert!(check_placements("amd", &details).is_ok());
+        details.insert("placement.a.base-lean.0".into(), "undecided: moved read".into());
+        assert!(check_placements("amd", &details).is_err());
+    }
+
     #[test]
     fn validation_reuse_requires_exact_dxil_and_validator_and_counts_actual_calls() {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
@@ -579,7 +642,7 @@ mod tests {
     #[test]
     fn replacement_failure_cannot_be_hidden() {
         let mut details = BTreeMap::new();
-        let rows = observe(b"invalid", [1; 32], false, &mut None, &Fingerprints::new(), &mut details);
+        let rows = observe(b"invalid", [1; 32], false, false, &mut None, &Fingerprints::new(), &mut details);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, Status::NotDxbc);
         assert!(rows[0].body.is_none() && rows[0].abi.is_none() && rows[0].dxil.is_none());
@@ -609,7 +672,7 @@ mod tests {
     }
     #[test]
     fn invalid_arguments_precede_publication() {
-        let options = CollectOptions { validate: false, jobs: 0, promoted_only: false, reverse: false, validated_cache: None };
+        let options = CollectOptions { validate: false, jobs: 0, promoted_only: false, reverse: false, validated_cache: None, check_placement: false };
         assert!(run(vec![], Path::new("unused"), "amd", options).is_err());
         assert!(publish("unknown").is_err());
         assert!(FIXTURE.get().is_none());

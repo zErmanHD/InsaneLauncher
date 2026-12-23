@@ -5,7 +5,7 @@
 }
 .saves-page #saves-heading.save-current { padding-block: 16px; }
 .saves-page .runtime-row { padding-block: 13px; }
-.saves-page .card-head { flex-wrap: wrap; }
+.saves-page .card-head, .saves-page .save-source, .saves-page .save-source .runtime-actions { flex-wrap: wrap; }
 .saves-page .card-head + .runtime-row { border-top: none; }
 .saves-page .runtime-info, .saves-page .runtime-detail, .save-confirm { overflow-wrap: anywhere; }
 .saves-page .save-empty {

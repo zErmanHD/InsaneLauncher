@@ -59,7 +59,7 @@ import { changePath, pickPath, refreshReady, resolveCoreMismatch } from './paths
 import { applyConsoleProfile, applyPreset, smartFrameGeneration } from './graphics-presets'
 import { clearTrimUndo } from './vram-fit'
 import { refreshSettings, saveConfig, saveTitleSetting } from './persistence'
-import { el, formatTimestamp } from './render'
+import { el, formatTimestamp, shaderFolderIssue } from './render'
 import { beginPreparation, finishPreparation } from './preparation'
 import { applyUiScale, writeUiScale } from './scale'
 import {
@@ -524,6 +524,12 @@ async function refreshSetup(): Promise<void> {
   }
   const checks = refreshPcChecks().then(() => {
     updateSystemBadge()
+    const shaders = shaderFolderIssue()
+    if (shaders && !state.notice) {
+      setNotice(shaders.detail, true, [shaders.fix
+        ? { label: shaders.fix, action: 'setup-shader-folder', primary: true }
+        : { label: 'Open System', action: 'notice-open-setup', primary: true }])
+    }
     if (state.firstRunPending) redraw()
     else if (state.tab === 'Play') updateFactsBar()
   })

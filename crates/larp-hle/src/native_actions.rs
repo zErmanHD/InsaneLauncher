@@ -790,21 +790,28 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                 );
             }
             let patch_native = cfg.enabled && subscribed;
-            if changed {
+            if !world {
+                st.logged_layouts = [None; 3];
+            }
+            if changed && layout_seat.is_none() {
                 LAYOUT.store(0, Ordering::Release);
             }
             if (due_scan || changed) && (layout_seat.is_some() || patch_native) {
                 if let Some((count, cptr)) = controls_header(base as u64) {
                     let candidates = collect_target_mappings(base as u64, count, cptr, &st);
-                    if let Some(seat) = layout_seat {
-                        let layout = read_layout(base as u64, count, cptr, &st, &candidates);
+                    if let Some(seat) = layout_seat
+                        && let Some(slot) = layout_slot(seat)
+                    {
+                        // Only the foot scan resolves from `prev`; vehicle scans
+                        // stay plain, so don't hand them a remembered layout.
+                        let prev = if seat == Seat::None {
+                            st.logged_layouts[slot].unwrap_or_default()
+                        } else {
+                            PadLayout::default()
+                        };
+                        let layout = read_layout(base as u64, count, cptr, &st, &candidates, prev);
                         let packed = PadLayout::tag(seat) | layout.0;
                         LAYOUT.store(packed, Ordering::Release);
-                        let slot = match seat {
-                            Seat::Driver => 1,
-                            Seat::BoatDriver => 2,
-                            _ => 0,
-                        };
                         if st.logged_layouts[slot] != Some(layout) {
                             st.logged_layouts[slot] = Some(layout);
                             tracing::info!(
@@ -817,6 +824,10 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                     if patch_native {
                         bind_actions(base, &mut st, count, cptr, &candidates, cfg.aircraft_bumper_yaw);
                     }
+                } else if layout_seat == Some(Seat::None) {
+                    // A temporarily unavailable control table is also an incomplete scan.
+                    let foot = st.logged_layouts[0].unwrap_or_default();
+                    LAYOUT.store(PadLayout::tag(Seat::None) | foot.0, Ordering::Release);
                 } else {
                     LAYOUT.store(0, Ordering::Release);
                 }
@@ -1062,7 +1073,22 @@ impl LayoutMasks {
         masks[usize::from(target.source)] |= mask;
     }
 
+    #[cfg(test)]
     fn resolve(&self, seat: Option<Seat>) -> PadLayout {
+        self.resolve_from(seat, PadLayout::default())
+    }
+
+    /// The layout this scan reads, starting from `prev`, the last layout used
+    /// for this seat. On foot, an action this scan cannot read (no active or
+    /// usable mapping) keeps its route from `prev`, and a scan that does not
+    /// resolve to one button per action keeps all of `prev`. Interaction
+    /// prompts switch sprint, jump and crouch mappings off and on, and falling
+    /// back to Classic then swaps keys and prompt labels mid-game (#1304).
+    /// With `prev` Classic, this is the plain scan. Deliberately, an action
+    /// the player genuinely unbound also keeps its `prev` route until a clear
+    /// scan reads it again: unreadable and unbound look the same here, and
+    /// guessing Classic is the bug being fixed.
+    fn resolve_from(&self, seat: Option<Seat>, prev: PadLayout) -> PadLayout {
         let foot = seat == Some(Seat::None);
         // Standard moves sprint A -> LS, crouch LS -> B and jump X -> A.
         // X is the only remaining destination for reload, even if the scene
@@ -1078,7 +1104,9 @@ impl LayoutMasks {
             } else if let Some(to) = choose_pad_source(mask, from as u8) {
                 layout.set(from as u8, to);
             } else if foot && mask != 0 {
-                return PadLayout::default();
+                return prev;
+            } else if foot {
+                layout.set(from as u8, prev.source(from as u8));
             }
         }
         // Include literal sources too. A permutation of all 16 inputs is
@@ -1086,15 +1114,34 @@ impl LayoutMasks {
         if foot {
             let destinations = (0..16).fold(0u16, |bits, from| bits | (1 << layout.source(from)));
             if destinations != u16::MAX {
-                return PadLayout::default();
+                return prev;
             }
         }
         layout
     }
 }
 
+/// Remembered-layout slot per seat. Slot 0 is the foot layout only:
+/// passenger and aircraft seats never scan a layout, so they get no slot
+/// and can neither read nor overwrite the foot `prev`.
+fn layout_slot(seat: Seat) -> Option<usize> {
+    match seat {
+        Seat::None => Some(0),
+        Seat::Driver => Some(1),
+        Seat::BoatDriver => Some(2),
+        Seat::AircraftPilot | Seat::DronePilot | Seat::Passenger => None,
+    }
+}
+
 /// Read only. The game's save and physical controller mappings stay intact.
-unsafe fn read_layout(base: u64, count: usize, cptr: u64, st: &EngineState, candidates: &[u64]) -> PadLayout {
+unsafe fn read_layout(
+    base: u64,
+    count: usize,
+    cptr: u64,
+    st: &EngineState,
+    candidates: &[u64],
+    prev: PadLayout,
+) -> PadLayout {
     let mut masks = LayoutMasks::default();
     for &mapping in candidates {
         let ctl = unsafe { ((mapping + 0x18) as *const u16).read_unaligned() };
@@ -1104,7 +1151,7 @@ unsafe fn read_layout(base: u64, count: usize, cptr: u64, st: &EngineState, cand
             masks.include(target, mask);
         }
     }
-    masks.resolve(st.layout_seat)
+    masks.resolve_from(st.layout_seat, prev)
 }
 
 struct MinigameScan {
@@ -1893,8 +1940,8 @@ pub(crate) fn our_window_in_front() -> bool {
 fn vk_down(vk: u8) -> bool {
     match vk {
         0 => false,
-        _ if crate::modules::gameinput::is_perf_key(vk) => false,
-        0x79 | 0x1b if mnk::closing_key(vk, mnk::CLOSING_INPUTS.load(Ordering::Acquire)) => false,
+        _ if crate::modules::gameinput::shortcut(vk) => false,
+        _ if mnk::closing_key(vk, mnk::CLOSING_INPUTS.load(Ordering::Acquire)) => false,
         _ if mnk::is_mouse_button(vk) => mnk::mouse_button_held(vk, 0),
         // Generic Shift / Ctrl / Alt match either left or right side.
         0x10 => unsafe { GetAsyncKeyState(0xA0) < 0 || GetAsyncKeyState(0xA1) < 0 },
@@ -2071,7 +2118,16 @@ mod tests {
         }
         let scan = |controls: &[[u8; CONTROL_SIZE]; 4], mappings: &[[u64; 9]; 4]| {
             let candidates = mappings.each_ref().map(|mapping| mapping.as_ptr() as u64);
-            unsafe { read_layout(base, controls.len(), controls.as_ptr() as u64, &st, &candidates) }
+            unsafe {
+                read_layout(
+                    base,
+                    controls.len(),
+                    controls.as_ptr() as u64,
+                    &st,
+                    &candidates,
+                    PadLayout::default(),
+                )
+            }
         };
         let standard = PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)]);
         assert_eq!(scan(&controls, &mappings), standard, "active chord");
@@ -2133,6 +2189,129 @@ mod tests {
             actual.sort_unstable();
             assert_eq!(actual, std::array::from_fn(|i| i as u8));
         }
+    }
+
+    fn standard_routes() -> PadLayout {
+        PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)])
+    }
+
+    #[test]
+    fn prompt_contexts_keep_the_standard_layout_instead_of_classic() {
+        let foot = Some(Seat::None);
+        let standard = standard_routes();
+        // Every foot action unreadable (interaction prompt up): keep Standard.
+        assert_eq!(
+            LayoutMasks::default().resolve_from(foot, standard),
+            standard
+        );
+        // Only some actions readable, all still on their Standard buttons.
+        for (from, to) in [(7, 6), (10, 5), (6, 10), (5, 7)] {
+            let mut masks = LayoutMasks::default();
+            masks.include(
+                LayoutTarget {
+                    source: from,
+                    specific: false,
+                },
+                1 << to,
+            );
+            assert_eq!(
+                masks.resolve_from(foot, standard),
+                standard,
+                "only {from} readable"
+            );
+        }
+        // Sprint readable on several buttons, none its own (#1304 log 03:58:29).
+        let mut ambiguous = LayoutMasks::default();
+        ambiguous.include(
+            LayoutTarget {
+                source: 6,
+                specific: false,
+            },
+            (1 << 4) | (1 << 10),
+        );
+        assert_eq!(ambiguous.resolve_from(foot, standard), standard);
+        // A half-updated scan sending jump back to X while sprint is unreadable
+        // would leave A unused and X doubled: keep Standard.
+        let mut half = LayoutMasks::default();
+        half.include(
+            LayoutTarget {
+                source: 7,
+                specific: false,
+            },
+            1 << 7,
+        );
+        half.include(
+            LayoutTarget {
+                source: 10,
+                specific: false,
+            },
+            1 << 5,
+        );
+        assert_eq!(half.resolve_from(foot, standard), standard);
+    }
+
+    #[test]
+    fn a_clear_classic_scan_still_switches_at_once() {
+        let foot = Some(Seat::None);
+        let mut classic = LayoutMasks::default();
+        for &(_, source) in FOOT {
+            classic.common[source as usize] = 1 << source;
+        }
+        assert_eq!(
+            classic.resolve_from(foot, standard_routes()),
+            PadLayout::default()
+        );
+        // And back: a clear Standard scan replaces a kept Classic layout.
+        let mut standard = LayoutMasks::default();
+        for (from, to) in [(6, 10), (10, 5), (7, 6), (5, 7)] {
+            standard.include(
+                LayoutTarget {
+                    source: from,
+                    specific: false,
+                },
+                1 << to,
+            );
+        }
+        assert_eq!(
+            standard.resolve_from(foot, PadLayout::default()),
+            standard_routes()
+        );
+        // Vehicles keep the plain scan.
+        let car = Some(Seat::Driver);
+        assert_eq!(
+            LayoutMasks::default().resolve_from(car, standard_routes()),
+            PadLayout::default()
+        );
+    }
+
+    #[test]
+    fn only_foot_driver_and_boat_have_remembered_layout_slots() {
+        // Slot 0 feeds the foot scan's `prev`, so no other seat may share it:
+        // a passenger or pilot layout must never carry into the foot scan.
+        assert_eq!(layout_slot(Seat::None), Some(0));
+        assert_eq!(layout_slot(Seat::Driver), Some(1));
+        assert_eq!(layout_slot(Seat::BoatDriver), Some(2));
+        assert_eq!(layout_slot(Seat::AircraftPilot), None);
+        assert_eq!(layout_slot(Seat::DronePilot), None);
+        assert_eq!(layout_slot(Seat::Passenger), None);
+    }
+
+    #[test]
+    fn kept_standard_layout_labels_prompts_with_distinct_keys() {
+        let kept = LayoutMasks::default().resolve_from(Some(Seat::None), standard_routes());
+        let caps = larp_game::prompts::KeyCapLayout::foot(|from| kept.source(from));
+        assert_eq!(caps.foot_label(6), Some(7), "A shows the jump key (Space)");
+        assert_eq!(caps.foot_label(7), Some(5), "X shows the reload key (R)");
+        assert_eq!(
+            caps.foot_label(5),
+            Some(10),
+            "B shows the crouch key (Ctrl)"
+        );
+        assert_eq!(
+            caps.foot_label(10),
+            Some(6),
+            "LS shows the sprint key (Shift)"
+        );
     }
 
     #[test]

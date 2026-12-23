@@ -85,10 +85,11 @@ fn empty_config_has_the_windows_wire_defaults() {
             "ultimateEdition": false, "viceCityPack": false,
             "dlssPreset": "default", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
             "subrenderWorkers": 0, "lazyPipelines": false, "prepareMode": "full",
-            "perfOverlay": false, "hidePipelineBanner": false, "autoMinimize": true, "autoRuntimes": true,
+            "hidePipelineBanner": false, "autoMinimize": true, "autoRuntimes": true,
             "gameLanguage": "auto", "ultrawide": false, "noLetterbox": false, "disableNativeMods": false,
             "allowTearing": true, "vsync": false, "asyncCompute": true,
-            "weatherFix": false, "rainFix": true, "gpuCrashDiagnostics": false,
+            "steadierSound": false, "weatherFix": false, "rainFix": true, "gpuCrashDiagnostics": false,
+            "gpuCrashAuto": true,
             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
             "dsLightbar": "dynamic", "dsHaptics": true, "dstorageCacheGb": null,
             "useMfgUnlocker": true, "mfgUnlocker": ""
@@ -275,6 +276,19 @@ fn launcher_palettes_and_legacy_colors_round_trip() {
     assert_eq!(Config::load(dir.path()).unwrap().theme, config.theme);
     config.theme.preset = "unknown".into();
     assert!(config.validate().is_err());
+}
+
+#[test]
+fn retired_mission_choices_never_hide_saved_preferences() {
+    let temp = tempfile::tempdir().unwrap();
+    for choice in ["catering", "scriptRead", "unknown"] {
+        let saved = json!({"missionGuard": choice, "language": "de", "launch": {"steadierSound": true}});
+        fs::write(temp.path().join("launcher-config.json"), saved.to_string()).unwrap();
+        let config = Config::read_saved(temp.path()).unwrap().unwrap();
+        assert_eq!(config.language, "de");
+        assert!(config.launch.steadier_sound);
+        assert!(serde_json::to_value(config).unwrap().get("missionGuard").is_none());
+    }
 }
 
 #[test]

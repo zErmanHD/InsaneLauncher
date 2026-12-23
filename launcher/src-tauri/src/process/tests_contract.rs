@@ -66,7 +66,6 @@ fn play() -> Env {
         ("LARP_LAZY_PIPELINES", "0"),
         ("LARP_MNK_BINDINGS", "@/game $ 雪/bindings.ini"),
         ("LARP_OVERLAY_THEME", "ember"),
-        ("LARP_PERF_OVERLAY", "0"),
         ("LARP_RAIN_FIX", "1"),
     ]);
     env
@@ -128,6 +127,45 @@ fn default_play_command() {
 }
 
 #[test]
+fn steadier_sound_preserves_environment_overrides() {
+    isolated(
+        |child, _| {
+            child.env("larp_audio_buffer_ms", "200").env("LARP_AUDIO_MMCSS", "0");
+        },
+        |root| {
+            let mut config = fixture(root);
+            config.launch.steadier_sound = true;
+            let child = action(&config, root, Kind::Play, false);
+            for key in ["LARP_AUDIO_BUFFER_MS", "LARP_AUDIO_MMCSS"] {
+                assert!(!child.get_envs().any(|(name, _)| name.eq_ignore_ascii_case(key)));
+            }
+        },
+    );
+}
+
+#[test]
+fn steadier_sound_supplies_defaults_only_on_play() {
+    isolated(
+        |_, _| {},
+        |root| {
+            let mut config = fixture(root);
+            config.launch.steadier_sound = true;
+            config.launch.prepare_mode = "balanced".into();
+            for kind in [Kind::Play, Kind::Shaders] {
+                let child = action(&config, root, kind, false);
+                for (key, value) in [("LARP_AUDIO_BUFFER_MS", "150"), ("LARP_AUDIO_MMCSS", "1")] {
+                    let assigned = child.get_envs().find(|(name, _)| *name == key);
+                    assert_eq!(
+                        assigned.map(|(_, v)| v),
+                        (kind == Kind::Play).then_some(Some(std::ffi::OsStr::new(value)))
+                    );
+                }
+            }
+        },
+    );
+}
+
+#[test]
 fn configured_play_and_balanced_have_distinct_environment_contracts() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -147,7 +185,6 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         subrender_workers: 5,
         lazy_pipelines: true,
         prepare_mode: "balanced".into(),
-        perf_overlay: true,
         hide_pipeline_banner: true,
         game_language: "pt-BR".into(),
         ultrawide: true,
@@ -242,7 +279,6 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         ("LARP_NO_TEARING", "1"),
         ("LARP_OVERLAY_THEME", "ember;accent=#abcdef"),
         ("LARP_OWNED", "9PN4LLBR8RCH,9PLVSSH8849X"),
-        ("LARP_PERF_OVERLAY", "1"),
         ("LARP_RAIN_FIX", "0"),
         ("LARP_SUBRENDER_WORKERS", "5"),
         ("LARP_VSYNC", "1"),
@@ -501,7 +537,7 @@ const MANAGED: &str = "
     WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
     SECONDARY_MIP_BIAS ANISO_16 FULL_REFLECTIONS
     KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE FRAME_PACING UPSCALER
-    UPSCALER_SCALE SHARPENING SHARPENER RR FRAME_GENERATION FRAME_GENERATOR REFLEX
+    UPSCALER_SCALE SHARPENING SHARPENER RR RR_RAW FRAME_GENERATION FRAME_GENERATOR REFLEX
     FRAME_WARP_MAX_DEG TEXTURE_DETAIL DEPTH_OF_FIELD FIRST_PERSON VIGNETTE AIM_VIGNETTE DARK_EDGES
     HEAT_HAZE DRAW_SCALE CROWD_DENSITY TRAFFIC_DENSITY PANEL_SCALE PANEL_KEY COLOR_FILTER";
 

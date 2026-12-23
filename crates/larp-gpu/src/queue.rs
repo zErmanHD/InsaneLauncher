@@ -1395,6 +1395,12 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// `frames` more were presented. Only in a test that has a process of its own.
+#[cfg(test)]
+pub(crate) fn present_for_test(frames: u64) {
+    FRAMES.fetch_add(frames, Ordering::Relaxed);
+}
+
 /// Shows the planes' first resources in our window, the later planes laid
 /// over the first (`crate::planes`).
 ///

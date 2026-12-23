@@ -165,6 +165,35 @@ pub(crate) fn base_dir(launcher: &Path, _: impl FnOnce() -> Result<PathBuf>) -> 
         .map(Path::to_owned)
         .unwrap_or(default))
 }
+/// Not on a mounted network share, which can block without end when its
+/// server is gone.
+pub(crate) fn fixed_drive(path: &Path) -> bool {
+    // Without the list nobody can tell.
+    let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") else {
+        return false;
+    };
+    // Desktops mount removable drives here.
+    let removable = ["/media", "/run/media"].iter().any(|dir| path.starts_with(dir));
+    path.is_absolute() && !removable && !on_share(&mounts, path)
+}
+
+fn on_share(mounts: &str, path: &Path) -> bool {
+    const SHARES: [&str; 11] = [
+        "nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "afs", "ceph", "autofs", "fuse.sshfs", "fuse.rclone",
+    ];
+    mounts
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ').skip(1);
+            let point = fields.next()?.replace("\\040", " ");
+            Some((point, fields.next()?))
+        })
+        // The deepest mount holds the path, the later of two on one point.
+        .filter(|(point, _)| path.starts_with(point))
+        .max_by_key(|(point, _)| point.len())
+        .is_some_and(|(_, kind)| SHARES.contains(&kind))
+}
+
 pub(crate) fn save_candidates() -> Vec<(PathBuf, String)> {
     let env = Environment::capture();
     [
@@ -316,6 +345,20 @@ fn locale(vars: impl Iterator<Item = String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_deepest_mount_decides_whether_a_path_is_on_a_share() {
+        let mounts = "/dev/sda1 / ext4 rw 0 0\nnas:/a /mnt/my\\040nas nfs4 rw 0 0\n/dev/sdb1 /mnt/my\\040nas/disk btrfs rw 0 0\n";
+        for (path, share) in [
+            ("/home/player", false),
+            ("/mnt", false),
+            ("/mnt/my nas/data", true),
+            ("/mnt/my nas/disk/data", false),
+            ("/mnt/my nasty", false),
+        ] {
+            assert_eq!(on_share(mounts, Path::new(path)), share, "{path}");
+        }
+        assert!(!fixed_drive(Path::new("relative")));
+    }
     #[test]
     fn locale_stops_at_the_first_nonempty_category() {
         assert_eq!(

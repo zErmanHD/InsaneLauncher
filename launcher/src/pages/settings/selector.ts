@@ -2,7 +2,7 @@ import { icons } from '../../controls'
 import { optionAvailable, syncDropdowns } from '../../dropdown'
 import { getLanguage, t } from '../../i18n'
 import {
-  el, formatSliderReadout, getFieldDimState, isIntelGpu, isNvidiaGpu,
+  el, formatSliderReadout, fsrMultiFrame, getFieldDimState, isIntelGpu, isNvidiaGpu,
   selectedFrameGenProvider, settingValue, tx,
 } from '../../render'
 import { state } from '../../state'
@@ -219,11 +219,14 @@ function frameGeneratorNotes(key: string): { info: string[]; warn: string[] } {
   const warn: string[] = []
   if (key !== 'frame_generator' && key !== 'frame_generation') return { info, warn }
   const fg = settingValue('frame_generation')
+  if (selectedFrameGenProvider('2x', 'dlss') === 'unlocker') {
+    info.push(t('On RTX 20/30, switching to DLSS Frame Generation later requires a game restart to load the unlocker.'))
+  }
   if (fg === 'default' || fg === 'off') return { info, warn }
   const gen = settingValue('frame_generator')
   const nonDlss = gen === 'fsr' || gen === 'xess' || (!isNvidiaGpu() && gen === 'default')
   if (gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')) {
-    info.push(t('FSR Frame Generation supports 2× only.'))
+    if (!fsrMultiFrame()) info.push(t('FSR Frame Generation supports 2× only.'))
   } else if (gen === 'xess' && !isIntelGpu()) {
     info.push(t('Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'))
   } else {

@@ -645,6 +645,36 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 /// Ended views and sets waiting past which [`retire`] says so once.
 const WAITING_MOST: usize = 1 << 16;
 
+/// One late-heap inspection. Report age in list serials, without adding
+/// timestamps to every bind. Limit the sample under ORDER and query the
+/// driver's private data only after releasing the lock.
+pub(crate) fn alias_waiters(heap: usize, candidates: &std::collections::HashSet<usize>) -> Option<[u64; 5]> {
+    use windows::core::Interface;
+    let order = ORDER.try_lock().ok()?;
+    let oldest = order.live.first().copied().unwrap_or(order.serial);
+    let waiting = order.ended.len() as u64;
+    let age = order.serial.saturating_sub(oldest);
+    let mut matched = Vec::new();
+    let mut scanned = 0;
+    for (_, ended) in order.ended.iter().take(4096) {
+        let resources = match ended {
+            Ended::Kept(k) => k.staged.resource.as_slice(),
+            Ended::Set(s) => s.resources.as_slice(),
+        };
+        for resource in resources {
+            if scanned >= 4096 { break; }
+            scanned += 1;
+            if candidates.contains(&(resource.as_raw() as usize)) {
+                matched.push(resource.clone());
+            }
+        }
+        if scanned >= 4096 { break; }
+    }
+    drop(order);
+    let hits = matched.iter().filter(|r| crate::poolheap::held_heap(r) == Some(heap)).count();
+    Some([waiting, oldest, age, scanned, hits as u64])
+}
+
 /// A draw state's place in the order of lists (the module notes, "The
 /// order of lists"): its serial while it is live, 0 otherwise. Made live
 /// at its first bind of tables through lists ([`Live::begin`], before any

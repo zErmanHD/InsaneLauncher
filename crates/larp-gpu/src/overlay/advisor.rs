@@ -54,6 +54,18 @@ pub(crate) mod vram;
 /// by the pass recorder; F5, F6, F7, F9 and F10 are VODKA's too.
 pub const DISMISS_KEY: &str = "F11";
 
+static MENU_KEY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x79);
+
+pub fn menu_key() -> u8 {
+    MENU_KEY.load(Ordering::Relaxed)
+}
+
+pub fn set_menu_key(vk: u8) {
+    if MENU_KEY.swap(vk, Ordering::Relaxed) != vk {
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// True while the user remapped the performance overlay key onto [`DISMISS_KEY`].
 static DISMISS_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
 
@@ -604,9 +616,9 @@ impl Diagnosis {
             ),
             Self::FrameCap { cap } => {
                 let tip = if cap < HIGHEST_CAP {
-                    "Raise the frame rate limit in F10"
+                    "Raise the frame rate limit in Settings"
                 } else {
-                    "F10 has no higher frame rate limit"
+                    "Settings has no higher frame rate limit"
                 };
                 (format!("Capped at {cap} FPS"), None, tip)
             }
@@ -862,7 +874,7 @@ impl Cause {
                 "The game may stutter or show objects late until the shaders are ready.".into(),
             ),
         };
-        let mut keys = vec![KeyHint { keys: vec!["F10".into()], action: "Settings".into() }];
+        let mut keys = vec![KeyHint { keys: vec![format!("F{}", menu_key() - 0x6f)], action: "Settings".into() }];
         if !dismiss_overridden {
             keys.push(KeyHint { keys: vec![DISMISS_KEY.into()], action: "Dismiss".into() });
         }
@@ -983,7 +995,73 @@ pub(crate) fn start() {
     }
 }
 
+// A busy menu can look like world rendering. Wait for the builder to
+// report a result instead of deciding from the draw count alone.
+#[derive(Default)]
+enum LightingCheck {
+    #[default]
+    Pending,
+    Showing(Instant),
+    Done,
+}
+
+impl LightingCheck {
+    fn step(
+        &mut self,
+        now: Instant,
+        settled: bool,
+        status: impl FnOnce() -> crate::rt::Lighting,
+        show: impl FnOnce(Notice),
+    ) -> bool {
+        use crate::rt::Lighting;
+        match self {
+            Self::Pending if settled => match status() {
+                Lighting::Pending => {}
+                Lighting::Healthy => *self = Self::Done,
+                Lighting::Warning(headline) => {
+                    let detail = "Rooms may look blue or white. You can keep playing.";
+                    tracing::warn!("{headline}. {detail}");
+                    show(Notice::Warning {
+                        headline: headline.into(),
+                        detail: detail.into(),
+                        keys: Vec::new(),
+                    });
+                    *self = Self::Showing(now);
+                    return true;
+                }
+            },
+            Self::Showing(start) if now.duration_since(*start) < Duration::from_secs(10) => return true,
+            Self::Showing(_) => *self = Self::Done,
+            _ => {}
+        }
+        false
+    }
+}
+
+#[test]
+fn lighting_check_waits_for_play_and_never_repeats() {
+    use crate::rt::Lighting;
+    let now = Instant::now();
+    let mut check = LightingCheck::default();
+    let unexpected = |_: Notice| -> () { panic!("unexpected warning") };
+    assert!(!check.step(now, false, || panic!("loading"), unexpected));
+    assert!(!check.step(now, true, || Lighting::Pending, unexpected));
+    assert!(check.step(now, true, || Lighting::Warning("Unavailable"), |notice| {
+        let Notice::Warning { headline, detail, .. } = notice else { panic!("missing warning") };
+        assert_eq!(headline, "Unavailable");
+        assert!(detail.contains("blue or white"));
+    }));
+    assert!(check.step(now, true, || panic!("already showing"), unexpected));
+    assert!(!check.step(now + Duration::from_secs(10), true, || panic!("expired"), unexpected));
+    assert!(!check.step(now, true, || panic!("already warned"), unexpected));
+
+    let mut healthy = LightingCheck::default();
+    assert!(!healthy.step(now, true, || Lighting::Healthy, unexpected));
+    assert!(!healthy.step(now, true, || panic!("already checked"), unexpected));
+}
+
 fn run() {
+    let mut lighting = LightingCheck::default();
     let mut last = (Instant::now(), FRAMES.load(Ordering::Relaxed));
     let stamped = std::sync::OnceLock::new();
     loop {
@@ -993,23 +1071,29 @@ fn run() {
         let presented = frames.saturating_sub(last.1);
         let seconds = now.duration_since(last.0).as_secs_f32();
         last = (now, frames);
-        let result = std::panic::catch_unwind(|| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if presented == 0 {
                 // Nothing presented: nothing to draw on, nothing queried.
                 let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
                 state.previous_cap = None;
                 state.alerts.pause();
             } else {
+                let settled = !crate::pipeline::startup_active() && ready_to_stamp(crate::world_drawn_for());
                 if stamped.get().is_none()
-                    && !crate::pipeline::startup_active()
-                    && ready_to_stamp(crate::world_drawn_for())
+                    && settled
                     && let Some((config, usage, arch)) = current_fit()
                 {
                     stamped.get_or_init(|| config.log(usage, arch));
                 }
-                tick(now, (seconds > 0.0).then(|| presented as f32 / seconds));
+                if !lighting.step(now, settled, crate::rt::lighting, |warning| {
+                    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    super::show_notice(warning.clone());
+                    state.drawn = Some(warning);
+                }) {
+                    tick(now, (seconds > 0.0).then(|| presented as f32 / seconds));
+                }
             }
-        });
+        }));
         if result.is_err() {
             tracing::warn!("performance advisor: a sample panicked");
         }
@@ -1780,7 +1864,7 @@ mod tests {
             assert!(tip.starts_with("Turn on upscaling") && !tip.contains("mode"), "{tip}");
         }
         let cap_tip = |cap| Diagnosis::FrameCap { cap }.limiter().unwrap().tip.unwrap();
-        assert_eq!(cap_tip(60), "Raise the frame rate limit in F10");
+        assert_eq!(cap_tip(60), "Raise the frame rate limit in Settings");
         for cap in [HIGHEST_CAP, 240] {
             assert!(!cap_tip(cap).starts_with("Raise"));
         }
