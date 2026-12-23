@@ -1,6 +1,6 @@
 [package]
 name = "larp-launcher"
-version = "0.9.9"
+version = "0.9.10"
 authors = ["InsaneTeam"]
 description = "Insane"
 edition = "2024"

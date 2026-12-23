@@ -556,7 +556,7 @@ mod tests {
         .unwrap();
         fs::write(&file, &before).unwrap();
         let err = rollback_root(base, &current, &chosen).unwrap_err();
-        assert!(err.to_string().contains("reopen VODKA"));
+        assert!(err.to_string().contains("reopen Insane"));
         assert_eq!(fs::read(&file).unwrap(), before);
         let before = &before[3..];
         fs::write(&file, before).unwrap();
@@ -827,7 +827,7 @@ mod tests {
             assert_eq!(old.exists(), blocked);
             if blocked {
                 assert_eq!(fs::read(&old).unwrap(), b"previous");
-                assert!(error.unwrap_err().to_string().contains("reopen VODKA"));
+                assert!(error.unwrap_err().to_string().contains("reopen Insane"));
             }
             for name in original {
                 assert_eq!(fs::read(root.join(name)).unwrap(), name.as_bytes());
@@ -845,7 +845,7 @@ mod tests {
     fn successful_install_preserves_unrelated_shader_and_user_state() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let current = root.join("vodka-launcher.exe");
+        let current = root.join("Insane-Launcher.exe");
         fs::write(&current, b"old launcher").unwrap();
         let custom = [
             "shader-replace/1111222233334444.pixel.dxil",

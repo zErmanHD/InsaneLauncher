@@ -51,8 +51,8 @@ fn embed_windows_version_info() {
     let rc_path = out_dir.join("insane_version.rc");
     let res_path = out_dir.join("insane_version.res");
     let rc = r#"1 VERSIONINFO
-FILEVERSION 0,9,3,0
-PRODUCTVERSION 0,9,3,0
+FILEVERSION 0,9,10,0
+PRODUCTVERSION 0,9,10,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -65,12 +65,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "InsaneTeam\0"
             VALUE "FileDescription", "Insane\0"
-            VALUE "FileVersion", "0.9.9.0\0"
+            VALUE "FileVersion", "0.9.10.0\0"
             VALUE "InternalName", "Insane\0"
             VALUE "LegalCopyright", "InsaneTeam\0"
             VALUE "OriginalFilename", "Insane.exe\0"
             VALUE "ProductName", "Insane\0"
-            VALUE "ProductVersion", "0.9.9.0\0"
+            VALUE "ProductVersion", "0.9.10.0\0"
         END
     END
     BLOCK "VarFileInfo"

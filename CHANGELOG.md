@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.9.10
+
+- **AMD Anti-Lag 2 no longer slows the game down with frame generation.** The pacer took the time from a frame's first piece to its last as the card's work, idle gaps included, and held the next frame back for it. It now paces by the time the card really works. On an RX 9070 XT with Windows 11, driving fast: about 23 ms a frame instead of 30, with more even frames than with Anti-Lag off. Radeon cards with Reflex / Anti-Lag 2 on; NVIDIA Reflex is unchanged.
+
 ## 0.9.1 - Raw reflections, faster driving streaming, road and shadow fixes
 
 ⚠️ AMD Radeon support is experimental (RDNA 2 or newer). Even high-end GPUs may crash, show missing textures or fail to start. Start with FSR and frame generation off.

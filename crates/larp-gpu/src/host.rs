@@ -2907,6 +2907,8 @@ struct ClockState {
     idle: [Option<std::time::Instant>; 2],
     /// While both are idle: since when, and what [`worked`] said then.
     none: Option<(std::time::Instant, u64)>,
+    /// How long both were idle so far, microseconds ([`Host::card_idle_us`]).
+    idle_us: u64,
     /// Per queue, the waits for the other queue put on it and not yet
     /// watched, oldest first: the signals sent on its fence before the
     /// wait, and the value of the other queue's host fence it waits for.
@@ -2929,6 +2931,7 @@ impl ClockState {
             sent: [const { ClockMark::Host(0) }; 2],
             idle: [Some(std::time::Instant::now()); 2],
             none: None,
+            idle_us: 0,
             waits: Default::default(),
             watched: [false; 2],
             held: [None; 2],
@@ -2940,7 +2943,9 @@ impl ClockState {
         self.sent[queue] = mark;
         if self.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = self.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let idle_us = since.elapsed().as_micros() as u64;
+                self.idle_us += idle_us;
+                CARD_CLOCK_US[0].fetch_add(idle_us, Ordering::Relaxed);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
             }
             clock_both(self);
@@ -3248,7 +3253,8 @@ fn presents_ahead_line() {
 
 fn card_clock_enabled() -> bool {
     static FORCE: OnceLock<bool> = OnceLock::new();
-    // The automatic advisor also consumes GPU busy samples without F9 open.
+    // The automatic advisor also consumes GPU busy samples without F9 open,
+    // and Anti-Lag 2 paces by them.
     cfg!(feature = "diagnostics")
         || *FORCE.get_or_init(|| {
             crate::pipeline::evidence::session().is_some()
@@ -3256,6 +3262,7 @@ fn card_clock_enabled() -> bool {
         })
         || crate::overlay::advisor::mode() != crate::overlay::advisor::Mode::Off
         || crate::overlay::shown()
+        || crate::antilag::paces()
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
@@ -13682,6 +13689,14 @@ impl Host {
             }
         });
         Some(clock)
+    }
+
+    /// How long the card has had nothing of ours queued on either host queue
+    /// since the clock's start, microseconds. `None` while the clock is off.
+    pub(crate) fn card_idle_us(&self) -> Option<u64> {
+        let clock = self.card_clock()?;
+        let state = clock_state(&clock.state, &clock.suspended);
+        Some(state.idle_us + state.none.map_or(0, |(since, _)| since.elapsed().as_micros() as u64))
     }
 
     /// A list for the sends ahead of a submission ([`Host::small_send`]

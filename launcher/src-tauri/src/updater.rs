@@ -966,47 +966,29 @@ mod tests {
         }
     }
 
+    /// Insane is published on GitHub only: a failed download has no second
+    /// source to fall back to.
     #[test]
-    fn mirror_timeout_retries_same_tag_with_github_checksums() {
-        let mut attempts = Vec::new();
-        let (info, ()) = download_with_fallback(mirror_release(), |info| {
-            attempts.push(info.source.clone());
-            if attempts.len() == 1 {
-                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
-            }
-            let base = "https://github.com/skuza-oss/vodka/releases/download/v0.7.7";
-            assert_eq!(info.asset_url, Some(format!("{base}/{ASSET_NAME}")));
-            assert_eq!(info.checksums_url, Some(format!("{base}/{CHECKSUMS_NAME}")));
-            assert!(allowed_update_url(info.asset_url.as_deref().unwrap()));
-            assert!(allowed_update_url(info.checksums_url.as_deref().unwrap()));
-            assert_eq!(info.asset_size, None);
-            Ok(())
+    fn failed_download_is_reported_after_one_attempt() {
+        let mut attempts = 0;
+        let error = download_with_fallback(mirror_release(), |_| -> Result<()> {
+            attempts += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
         })
-        .unwrap();
-        assert_eq!(attempts, ["git.gtahub.st", "GitHub"]);
-        assert_eq!(info.source, "GitHub");
-        assert_eq!(info.release_url, "https://github.com/skuza-oss/vodka/releases/tag/v0.7.7");
-        assert_eq!(info.latest_version, "0.7.7");
-        assert_eq!(info.notes, "notes");
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert!(format!("{error:#}").contains("timed out"));
     }
 
     #[test]
-    fn github_fallback_rejects_checksum_mismatch() {
-        let mut attempts = 0;
-        let error = download_with_fallback(mirror_release(), |info| {
-            attempts += 1;
-            if info.source == Source::Mirror.name() {
-                bail!("mirror archive timed out");
-            }
-            let sums = format!("{:x}  {ASSET_NAME}", Sha256::digest(b"github archive"));
+    fn download_rejects_checksum_mismatch() {
+        let error = download_with_fallback(mirror_release(), |_| {
+            let sums = format!("{:x}  {ASSET_NAME}", Sha256::digest(b"published archive"));
             let expected = parse_checksum(&sums, ASSET_NAME).unwrap();
-            verify_checksum(Sha256::new_with_prefix(b"mirror archive"), &expected)
+            verify_checksum(Sha256::new_with_prefix(b"other archive"), &expected)
         })
         .unwrap_err();
-        assert_eq!(attempts, 2);
-        let message = format!("{error:#}");
-        assert!(message.contains("mirror archive timed out"));
-        assert!(message.contains("SHA-256 mismatch"));
+        assert!(format!("{error:#}").contains("SHA-256 mismatch"));
     }
 
     #[test]
@@ -1285,7 +1267,7 @@ mod tests {
                 Ok(())
             }).unwrap();
             assert_eq!(fs::read(base.join("vodka.exe")).unwrap(), b"replacement");
-            assert_eq!(fs::read(base.join("vodka-launcher.exe")).unwrap(), b"replacement");
+            assert_eq!(fs::read(base.join("Insane-Launcher.exe")).unwrap(), b"replacement");
             assert!(!base.join("launcher-config.json").exists());
         }
     }
@@ -1408,11 +1390,11 @@ mod tests {
     #[test]
     fn parses_sha256sums_lines() {
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
-        let text = format!("# release sums\n{hash}  vodka-win64.zip\n");
+        let text = format!("# release sums\n{hash}  insane-win64.zip\n");
         assert_eq!(parse_checksum(&text, ASSET_NAME).as_deref(), Some(hash));
-        let star = format!("{} *dist/vodka-win64.zip\n", hash.to_uppercase());
+        let star = format!("{} *dist/insane-win64.zip\n", hash.to_uppercase());
         assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
-        assert_eq!(parse_checksum("badhash  vodka-win64.zip", ASSET_NAME), None);
+        assert_eq!(parse_checksum("badhash  insane-win64.zip", ASSET_NAME), None);
     }
 
     #[test]
@@ -1743,7 +1725,7 @@ mod tests {
     }
 
     #[test]
-    fn forgejo_redirects_only_to_the_requested_release_attachment() {
+    fn upstream_mirror_downloads_no_longer_redirect_to_attachments() {
         for (tag, id, name) in [
             ("v0.7.7", "16108", CHECKSUMS_NAME),
             ("v0.7.7", "16105", ASSET_NAME),
@@ -1757,8 +1739,7 @@ mod tests {
             ));
             assert!(allowed_update_url(original.as_str()));
             assert!(!allowed_update_url(attachment.as_str()));
-            assert!(allowed_redirect(&[original], &attachment));
-            assert!(allowed_response_url(&attachment));
+            assert!(!allowed_redirect(&[original], &attachment));
         }
     }
 

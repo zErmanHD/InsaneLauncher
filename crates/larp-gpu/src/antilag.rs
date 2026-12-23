@@ -19,6 +19,12 @@
 //!    `radv_anti_lag.c` control law in D3D12 using calibrated graphics-queue
 //!    timestamps (`GetClockCalibration` + `ID3D12QueryHeap(TIMESTAMP)`),
 //!    delimited strictly once per **real title frame**.
+//!
+//!    The title sends a frame in pieces, and the card stands idle between
+//!    them. The span from the first piece to the last therefore grows with
+//!    our own sleep, and pacing by it feeds back (30 ms a frame where the
+//!    card needs 20). The pace is the card's work instead: the frame's
+//!    period less the time the card had nothing queued ([`Work`]).
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
@@ -263,9 +269,55 @@ impl Calibration {
     }
 }
 
+/// The frames the card's work is a mean of.
+const WORK_FRAMES: usize = 8;
+
+/// The card's work per title frame: when each of the last ticks began and how
+/// long the card had been idle by then, nanoseconds, oldest first.
+#[derive(Clone, Copy, Debug, Default)]
+struct Work {
+    ticks: [(u64, u64); WORK_FRAMES + 1],
+    len: usize,
+}
+
+impl Work {
+    fn tick(&mut self, now_ns: u64, idle_ns: Option<u64>) {
+        let Some(idle_ns) = idle_ns else {
+            self.len = 0;
+            return;
+        };
+        // A pause, a load or a long hitch says nothing about the frames.
+        if self.len > 0 && now_ns.saturating_sub(self.ticks[self.len - 1].0) > MAX_FRAME_TIME_NS {
+            self.len = 0;
+        }
+        if self.len == self.ticks.len() {
+            self.ticks.rotate_left(1);
+            self.len -= 1;
+        }
+        self.ticks[self.len] = (now_ns, idle_ns);
+        self.len += 1;
+    }
+
+    /// The mean, once there are enough ticks.
+    fn per_frame(&self) -> Option<u64> {
+        if self.len < self.ticks.len() {
+            return None;
+        }
+        let (first, last) = (self.ticks[0], self.ticks[WORK_FRAMES]);
+        let work = last.0.saturating_sub(first.0).saturating_sub(last.1.saturating_sub(first.1));
+        Some(work / WORK_FRAMES as u64).filter(|&w| w > 0)
+    }
+
+    /// What a frame that spanned `span` on the queue costs the card.
+    fn of(&self, span: u64) -> u64 {
+        self.per_frame().map_or(span, |work| work.min(span))
+    }
+}
+
 /// Pure Anti-Lag 2 control law matching Mesa 26.3's `radv_anti_lag.c`.
 #[derive(Clone, Copy, Debug, Default)]
 struct Controller {
+    work: Work,
     avg_frame_time: u64,
     deviation: u64,
     prev_input_begin: u64,
@@ -681,7 +733,8 @@ impl TitlePacer {
                     let gpu_start_ns = cal.device_to_host_ns(gpu_start);
                     let queuing_delay_ns =
                         (gpu_start_ns - front.submit_start_ns as i64).clamp(0, MAX_FRAME_TIME_NS as i64) as u64;
-                    ctrl.on_frame(frame_time_ns, queuing_delay_ns);
+                    let work_ns = ctrl.work.of(frame_time_ns);
+                    ctrl.on_frame(work_ns, queuing_delay_ns);
                     EVALUATED.fetch_add(1, Relaxed);
                     MAX_QUEUING_US.fetch_max(queuing_delay_ns / 1_000, Relaxed);
                 }
@@ -692,6 +745,7 @@ impl TitlePacer {
     fn tick_begin(&self, host: &Host, interval_ns: u64) {
         let (deadline, recal) = {
             let mut ctrl = self.controller.lock().unwrap_or_else(|e| e.into_inner());
+            ctrl.work.tick(qpc_now_ns(), host.card_idle_us().map(|us| us * 1_000));
             self.evaluate(&mut ctrl);
             let now = qpc_now_ns();
             ctrl.next_deadline(now, interval_ns)
@@ -732,6 +786,11 @@ const BACKEND_OFF: u8 = 0;
 const BACKEND_VK: u8 = 1;
 const BACKEND_PACER: u8 = 2;
 static ACTIVE_BACKEND: AtomicU8 = AtomicU8::new(BACKEND_OFF);
+
+/// Whether the title-frame pacer runs: it needs the card's clock.
+pub(crate) fn paces() -> bool {
+    ACTIVE_BACKEND.load(Relaxed) == BACKEND_PACER
+}
 
 static SLEEPS: AtomicU64 = AtomicU64::new(0);
 static SLEPT_US: AtomicU64 = AtomicU64::new(0);
@@ -867,7 +926,40 @@ pub(crate) fn line() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Calibration, Controller, MAX_FRAME_TIME_NS, ONE_MS_NS, max_fps_from_interval_us};
+    use super::{Calibration, Controller, MAX_FRAME_TIME_NS, ONE_MS_NS, WORK_FRAMES, Work, max_fps_from_interval_us};
+
+    /// A card that needs 20 ms a frame, whose pieces our own sleep spreads
+    /// over the whole period: paced by the span, the period would never come
+    /// back down from 30 ms.
+    #[test]
+    fn a_split_frame_is_paced_by_the_cards_work_not_its_span() {
+        let mut ctrl = Controller::default();
+        let (mut now, mut idle, mut period) = (1_000_000_000, 0, 30 * ONE_MS_NS);
+        for _ in 0..200 {
+            now += period;
+            idle += period - 20 * ONE_MS_NS;
+            ctrl.work.tick(now, Some(idle));
+            let work = ctrl.work.of(period);
+            ctrl.on_frame(work, ONE_MS_NS);
+            period = ctrl.wait_time(0).max(20 * ONE_MS_NS);
+        }
+        assert!(period <= 21 * ONE_MS_NS, "still {:.2} ms", period as f64 / 1e6);
+    }
+
+    #[test]
+    fn work_needs_the_clock_and_whole_frames_and_never_exceeds_the_span() {
+        let mut work = Work::default();
+        for i in 0..=WORK_FRAMES as u64 {
+            assert_eq!(work.of(7), 7, "too few ticks: the span");
+            work.tick(1 + i * 25 * ONE_MS_NS, Some(i * 5 * ONE_MS_NS));
+        }
+        assert_eq!(work.per_frame(), Some(20 * ONE_MS_NS));
+        assert_eq!(work.of(12 * ONE_MS_NS), 12 * ONE_MS_NS);
+        work.tick(10_000_000_000, Some(0));
+        assert_eq!(work.per_frame(), None, "a pause starts over");
+        work.tick(10_020_000_000, None);
+        assert_eq!(work.len, 0, "the clock is off");
+    }
 
     #[test]
     fn max_fps_rounds_interval_microseconds_accurately() {
