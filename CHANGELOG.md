@@ -9,7 +9,7 @@
 - **A mod manager in the launcher.** Mods, Discover lists over 250 mods with search and categories, and installs, updates, repairs and removes them with what they need. Files come from each author, must match a signed list, and stay in Insane's folder; what they replace comes back when a mod is removed. Mods that bring programs (.exe) say so and ask first, mods with their own installer are linked instead, and adult ones are hidden until you confirm that you are 18. Most mods in the list are untested with Insane. Windows and Linux. The list is [aVIary](https://github.com/CrumbleCode/aVIary)'s (MIT).
 - **Achievement titles and descriptions without an OpenXBL key.** All 55 are built in, in English, in the launcher and in the game's notices. Secret ones stay hidden until you unlock them.
 - **Test builds clean up after themselves.** On Windows, the launcher removes the files that the test builds before 1.0.0 left beside it. Saves, settings, mods and anything else stay.
-- **Christmas decorations in the launcher.** A snowy Vice City night with lights along the top, from 1 December to 6 January. It holds still while the game runs. Turn it off in Settings, Launcher, Appearance.
+- **Christmas decorations in the launcher.** A snowy Vice City night with lights along the top, from 1 December to 6 January. It holds still while the game runs. Turn it off in Settings, Launcher, Appearance. They move even when Windows' animation effects are off.
 
 The engine changes were tested on Radeon RX 9070 XT cards, on Linux and Windows 11. This version has not yet run on an NVIDIA card: of the engine changes only the processor wait, the pause menu row and the achievement titles apply there. The mod manager was tried on Linux; on Windows only its build was checked.
 

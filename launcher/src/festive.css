@@ -113,25 +113,18 @@
 .festive-still .festive-santa {
   display: none;
 }
-@media (prefers-reduced-motion: reduce) {
-  .festive-snow,
-  .festive-santa {
-    display: none;
-  }
+/* They move whatever Windows' animation setting says: their own switch turns them off. */
+.festive-flake {
+  animation: festive-fall linear infinite, festive-sway ease-in-out infinite alternate;
 }
-@media (prefers-reduced-motion: no-preference) {
-  .festive-flake {
-    animation: festive-fall linear infinite, festive-sway ease-in-out infinite alternate;
-  }
-  .festive-santa {
-    animation: festive-ride 48s 6s linear infinite;
-  }
-  .festive:not(.festive-still) .festive-glow {
-    animation: festive-glow 1.9s ease-in-out infinite alternate;
-  }
-  .festive .festive-glow + .festive-glow {
-    animation-delay: -1.9s;
-  }
+.festive-santa {
+  animation: festive-ride 48s 6s linear infinite;
+}
+.festive:not(.festive-still) .festive-glow {
+  animation: festive-glow 1.9s ease-in-out infinite alternate;
+}
+.festive .festive-glow + .festive-glow {
+  animation-delay: -1.9s;
 }
 @keyframes festive-fall {
   to {

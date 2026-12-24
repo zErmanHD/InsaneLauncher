@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 
@@ -24,4 +25,10 @@ test('the switch is on until turned off, and is kept', () => {
   writeFestive(true)
   assert.equal(readFestive(), true)
   assert.equal(values.size, 0)
+})
+
+test('the decorations move whatever the system animation setting is', () => {
+  const css = name => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8')
+  assert.doesNotMatch(css('festive.css'), /prefers-reduced-motion/)
+  assert.match(css('style.css'), /:where\(:not\(\.festive-flake, \.festive-santa, \.festive-glow\)\)/)
 })

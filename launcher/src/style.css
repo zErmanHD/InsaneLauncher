@@ -2505,7 +2505,8 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
      leaving Close hidden during the synchronous focus handoff. */
   .palette-drawer, .palette-drawer * { transition: none !important; }
 
-  *,
+  /* The Christmas decorations have a switch of their own. */
+  :where(:not(.festive-flake, .festive-santa, .festive-glow)),
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
