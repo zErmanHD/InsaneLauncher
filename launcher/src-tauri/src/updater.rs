@@ -72,6 +72,12 @@ impl Source {
 pub const ASSET_NAME: &str = "insane-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// v1.0.1 only carried a corrected 1.0.0 to launchers that compare nothing but the number. This
+/// launcher has what it brought.
+const CARRIED_VERSION: &str = "1.0.1";
+/// The launcher's name in SHA256SUMS.txt. A release whose files were replaced under the same number
+/// is found by it, so every such change needs a new launcher build.
+const LAUNCHER_NAME: &str = if cfg!(windows) { "Insane-Launcher.exe" } else { "insane-launcher" };
 
 const MAX_RELEASE_ZIP: u64 = 256 * 1024 * 1024;
 const MAX_RELEASE_MEMBER: u64 = 128 * 1024 * 1024;
@@ -465,8 +471,26 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// The latest Insane release from GitHub (`zErmanHD/InsaneLauncher`).
 pub fn check() -> Result<UpdateInfo> {
-    check_source(Source::GitHub)
-        .map_err(|github| anyhow!("Could not check for updates on GitHub: {github:#}"))
+    let mut info = check_source(Source::GitHub)
+        .map_err(|github| anyhow!("Could not check for updates on GitHub: {github:#}"))?;
+    if info.latest_version == CURRENT_VERSION {
+        // Without an answer the number alone decides, as before.
+        info.update_available = replaced(&info).unwrap_or(false);
+    }
+    Ok(info)
+}
+
+/// Whether the release with this launcher's number now has another launcher.
+fn replaced(info: &UpdateInfo) -> Result<bool> {
+    let url = info.checksums_url.as_deref().context("Release is missing SHA256SUMS.txt")?;
+    ensure!(allowed_update_url(url), "Refusing checksums from an unknown host");
+    let response = http_client(Duration::from_secs(20))?.get(url).send()?.error_for_status()?;
+    let sums = history::response_text(response, 64 * 1024)?;
+    Ok(differs(&sums, &fs::read(std::env::current_exe()?)?))
+}
+
+fn differs(sums: &str, launcher: &[u8]) -> bool {
+    parse_checksum(sums, LAUNCHER_NAME).is_some_and(|sum| sum != format!("{:x}", Sha256::digest(launcher)))
 }
 
 fn check_source(source: Source) -> Result<UpdateInfo> {
@@ -1136,6 +1160,19 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(calls, expected, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_release_replaced_under_its_number_is_an_update() {
+        let sums = |launcher: &[u8]| {
+            format!("{:x}  {ASSET_NAME}\n{:x}  {LAUNCHER_NAME}\n", Sha256::digest(b"zip"), Sha256::digest(launcher))
+        };
+        assert!(!differs(&sums(b"this"), b"this"));
+        assert!(differs(&sums(b"other"), b"this"));
+        assert!(!differs(&format!("{:x}  {ASSET_NAME}", Sha256::digest(b"zip")), b"this"), "older releases do not list it");
+        // Launchers that take only the package's line still find it.
+        assert_eq!(parse_checksum(&sums(b"other"), ASSET_NAME).unwrap(), format!("{:x}", Sha256::digest(b"zip")));
+        assert!(!is_newer(CARRIED_VERSION, "1.0.1") && is_newer(CARRIED_VERSION, "1.0.2"));
     }
 
     #[test]

@@ -55,6 +55,11 @@ PY
 )
 
 (cd "$out_dir" && sha256sum "$zip_name" > SHA256SUMS.txt)
+# The launcher compares its own line, to find a release replaced under the same number.
+(cd "$src" && sha256sum Insane-Launcher.exe >> "$out_dir/SHA256SUMS.txt")
+if [ -n "${INSANE_LINUX_DIR:-}" ]; then
+    (cd "$INSANE_LINUX_DIR" && sha256sum insane-launcher >> "$out_dir/SHA256SUMS.txt")
+fi
 
 echo "=== Release package ready for $tag ==="
 ls -lh "$out_dir/$zip_name" "$out_dir/SHA256SUMS.txt"

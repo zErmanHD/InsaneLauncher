@@ -97,7 +97,7 @@ fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Resu
     let latest_version = tag[1..].to_owned();
     Ok(UpdateInfo {
         current_version: CURRENT_VERSION.to_owned(),
-        update_available: is_newer(CURRENT_VERSION, &latest_version),
+        update_available: is_newer(CURRENT_VERSION, &latest_version) && is_newer(CARRIED_VERSION, &latest_version),
         latest_version,
         release_name: release
             .name
