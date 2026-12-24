@@ -70,7 +70,7 @@ pub struct ViseItem {
     path: PathBuf,
 }
 
-fn safe_name(name: &str) -> bool {
+pub(crate) fn safe_name(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()
@@ -151,7 +151,7 @@ fn check_dir(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn runner(config: &Config) -> Result<&Path> {
+pub(crate) fn runner(config: &Config) -> Result<&Path> {
     let exe = &config.paths.larp_exe;
     let dir = exe.parent().context("Choose the VODKA core in Settings → Launcher → Folders first.")?;
     ensure!(
@@ -170,7 +170,7 @@ fn runner(config: &Config) -> Result<&Path> {
     Ok(dir)
 }
 
-fn runtime_folder(name: &str) -> bool {
+pub(crate) fn runtime_folder(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "d3d12"
@@ -189,7 +189,7 @@ fn runtime_folder(name: &str) -> bool {
     )
 }
 
-fn runtime_file(name: &str) -> bool {
+pub(crate) fn runtime_file(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.ends_with(".exe")
         || matches!(
@@ -560,6 +560,11 @@ fn vise_root(config: &Config) -> Result<Option<&Path>> {
         .map(|_| dir))
 }
 
+/// Whether VISE is there and switched on.
+pub(crate) fn vise_ready(config: &Config) -> bool {
+    vise_root(config).is_ok_and(|dir| dir.is_some_and(|dir| proxy(dir).is_ok_and(|p| p == dir.join(PROXY))))
+}
+
 struct ViseConfig {
     plugins: PathBuf,
     scripts: PathBuf,
@@ -682,7 +687,7 @@ pub fn list(config: &Config) -> ModList {
     }
 }
 
-fn create_dir(dir: &Path) -> Result<()> {
+pub(crate) fn create_dir(dir: &Path) -> Result<()> {
     if check_dir(dir)? {
         return Ok(());
     }
@@ -763,7 +768,7 @@ fn rename_new(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-fn move_file(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn move_file(from: &Path, to: &Path) -> Result<()> {
     for path in [from, to] {
         ensure!(
             check_dir(path.parent().context("Missing parent folder")?)?,

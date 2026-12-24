@@ -1,0 +1,172 @@
+/* Christmas decorations (festive.ts): a snowy Vice City night. Nothing here takes a click. */
+#festive,
+#festive-scene {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+#festive {
+  position: fixed;
+  z-index: 3;
+}
+#festive-scene {
+  z-index: -1;
+}
+.festive .app-frame {
+  position: relative;
+  isolation: isolate;
+}
+.festive-city {
+  position: absolute;
+  inset: auto 0 64px;
+  height: min(62%, 560px);
+  background: url("/brand/festive/vice-night.svg") center bottom / cover no-repeat;
+  opacity: 0.48;
+  mask-image: linear-gradient(transparent, #000 45%);
+}
+.festive-santa {
+  position: absolute;
+  top: 17%;
+  left: -190px;
+  width: 170px;
+  height: 74px;
+  background: url("/brand/festive/santa.svg") center / contain no-repeat;
+}
+/* On the light palettes the night is a faint print, and the snow blue. */
+:is([data-theme="paper"], [data-theme="chalk"]) .festive-city {
+  opacity: 0.16;
+}
+:is([data-theme="paper"], [data-theme="chalk"]) .festive-snow {
+  filter: brightness(0.72) sepia(1) hue-rotate(180deg) saturate(1.6);
+}
+
+/* ------------------------------------------------ lights, along the top edge */
+.festive-lights {
+  position: absolute;
+  top: 0;
+  inset-inline: 0 146px; /* clear of the window buttons */
+  height: 34px;
+}
+.festive-glow {
+  position: absolute;
+  inset: 0;
+  background: url("/brand/festive/lights-a.svg") left top / 160px 34px repeat-x;
+}
+.festive-glow + .festive-glow {
+  background-image: url("/brand/festive/lights-b.svg");
+}
+
+/* ------------------------------------------------ hat, and snow that settled */
+.festive .brand {
+  position: relative;
+}
+.festive .brand::before {
+  content: "";
+  position: absolute;
+  left: -9px;
+  top: -11px;
+  width: 30px;
+  height: 24px;
+  background: url("/brand/festive/hat.svg") center / contain no-repeat;
+  transform: rotate(-14deg);
+  pointer-events: none;
+  z-index: 1;
+}
+.festive .actionbar {
+  position: relative;
+}
+.festive .actionbar::before,
+.festive #topbar-launch::before {
+  content: "";
+  position: absolute;
+  inset: -11px 0 auto;
+  height: 24px;
+  background: url("/brand/festive/drift.svg") left top / 480px 24px repeat-x;
+  pointer-events: none;
+}
+.festive #topbar-launch {
+  position: relative;
+}
+.festive #topbar-launch::before {
+  inset: -6px 2px auto;
+  height: 13px;
+  background-size: 260px 13px;
+}
+
+/* ------------------------------------------------ snow */
+.festive-snow {
+  position: absolute;
+  inset: 0;
+}
+.festive-flake {
+  position: absolute;
+  top: -18px;
+  border-radius: 50%;
+  background: #fff;
+}
+.festive-flake.crystal {
+  border-radius: 0;
+  background: url("/brand/festive/flake.svg") center / contain no-repeat;
+}
+.festive-still .festive-snow,
+.festive-still .festive-santa {
+  display: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .festive-snow,
+  .festive-santa {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .festive-flake {
+    animation: festive-fall linear infinite, festive-sway ease-in-out infinite alternate;
+  }
+  .festive-santa {
+    animation: festive-ride 48s 6s linear infinite;
+  }
+  .festive:not(.festive-still) .festive-glow {
+    animation: festive-glow 1.9s ease-in-out infinite alternate;
+  }
+  .festive .festive-glow + .festive-glow {
+    animation-delay: -1.9s;
+  }
+}
+@keyframes festive-fall {
+  to {
+    transform: translate3d(0, calc(100vh + 36px), 0) rotate(300deg);
+  }
+}
+@keyframes festive-sway {
+  from {
+    translate: calc(var(--sway) * -1);
+  }
+  to {
+    translate: var(--sway);
+  }
+}
+/* A third of the time in view, then away until the next pass. */
+@keyframes festive-ride {
+  0% {
+    transform: translate3d(0, 30px, 0) rotate(-4deg);
+  }
+  9% {
+    transform: translate3d(calc(27vw + 50px), -12px, 0) rotate(2deg);
+  }
+  18% {
+    transform: translate3d(calc(54vw + 100px), 22px, 0) rotate(-3deg);
+  }
+  27% {
+    transform: translate3d(calc(81vw + 150px), -8px, 0) rotate(-2deg);
+  }
+  33%,
+  100% {
+    transform: translate3d(calc(100vw + 200px), -24px, 0) rotate(-5deg);
+  }
+}
+@keyframes festive-glow {
+  from {
+    opacity: 0.35;
+  }
+}

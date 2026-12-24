@@ -13,6 +13,7 @@ mod view;
 #[cfg(test)]
 mod tests;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_gpu::overlay;
@@ -22,6 +23,18 @@ use super::{Opt, State};
 use catalog::{Item, Tab};
 use controls::Id;
 pub use input::{input, input_with_keys};
+
+/// Whether the title's pause menu shows its Exit Game row; the panel then has none.
+static PAUSE_MENU_HAS_EXIT: AtomicBool = AtomicBool::new(false);
+
+pub fn pause_menu_has_exit() {
+    PAUSE_MENU_HAS_EXIT.store(true, Ordering::Relaxed);
+}
+
+/// The pause menu's Exit Game: ends the title as closing its window does.
+pub fn exit_from_pause_menu() {
+    crate::modules::lifecycle::end_title("Exit Game in the pause menu", Box::new(|| {}));
+}
 pub(crate) use input::{input_with_pad_ids, suspend};
 
 /// The menu's actions, as bits of what is held.

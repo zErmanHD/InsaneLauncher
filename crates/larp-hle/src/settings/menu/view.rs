@@ -29,6 +29,9 @@ pub(super) fn refresh(s: &mut State, now: Instant, mut dirty: bool) {
 }
 
 fn visible(s: &State, item: Item) -> bool {
+    if item == Item::Control(Id::ExitGame) {
+        return !super::PAUSE_MENU_HAS_EXIT.load(Ordering::Relaxed);
+    }
     let Item::Option(key) = item else { return true };
     option(s, key).is_some() && catalog::relevant(key, &|k| {
         option(s, k).and_then(|opt| effective(s, opt)).unwrap_or_default()

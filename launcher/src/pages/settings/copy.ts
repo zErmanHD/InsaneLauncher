@@ -302,6 +302,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   language: { label: 'Language' },
   uiScale: { label: 'Interface size' },
   theme: { label: 'Theme' },
+  festive: { label: 'Christmas decorations', description: 'Snow and lights in the launcher from 1 December to 6 January.' },
   autoMinimize: { label: 'While playing', description: 'The launcher comes back when you quit the game.' },
   rememberWindowState: { label: 'Remember window size' },
   desktopShortcut: {

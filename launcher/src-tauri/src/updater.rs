@@ -370,6 +370,74 @@ pub fn cleanup_old_launcher() {
         });
 }
 
+/// What the test builds before 1.0.0 left beside the launcher: their files, and the runner their
+/// scripts set aside. A later test needs other names, or this would remove it.
+const TEST_FILES: &[&str] = &[
+    "Insane.exe.prima",
+    "Insane-nuovo.exe",
+    "Insane-098.exe",
+    "Insane-0.9.11.exe",
+    "PROVA-1-SPENTO.bat",
+    "PROVA-2-ACCESO.bat",
+    "PROVA-098.bat",
+    "PROVA-0.9.11.bat",
+    "RIPRISTINA.bat",
+    "Insane-diagnosi.bat",
+    "Insane-come-098.bat",
+    "Insane-prova-A.bat",
+    "Insane-prova-B.bat",
+    "LEGGIMI-PROVA.txt",
+    "LEGGIMI-TEST.txt",
+    "LEGGIMI-098.txt",
+    "Insane-prova-amici.zip",
+    "Insane-0.9.11-prova.zip",
+    "Insane-prova-098.zip",
+    "Insane-prova-098-v2.zip",
+    "Insane-prove-spike.zip",
+];
+
+/// Packages that went to one tester each, by the start of their names.
+const TEST_ZIPS: &[&str] = &["Insane-0.9.9-test-", "Insane-0.9.9-test2-", "Insane-0.9.10-test3-", "Insane-0.9.10-diagnosi-"];
+
+/// Removes the test files beside the launcher that have the test's name and its kind of content.
+pub fn cleanup_test_files() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        cleanup_test_files_in(dir);
+    }
+}
+
+fn cleanup_test_files_in(dir: &Path) {
+    // Only an installation has the runner; a download folder keeps its files.
+    if !dir.join("Insane.exe").is_file() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let names: Vec<_> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+    for name in names.iter().filter(|n| {
+        TEST_FILES.contains(&n.as_str()) || n.ends_with(".zip") && TEST_ZIPS.iter().any(|z| n.starts_with(z))
+    }) {
+        let path = dir.join(name);
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if !meta.is_file() || meta.len() > MAX_RELEASE_MEMBER {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else { continue };
+        let has = |word: &[u8]| bytes.windows(word.len()).any(|w| w == word);
+        let ours = if name.ends_with(".zip") {
+            bytes.starts_with(b"PK") && (has(b"LEGGIMI") || has(b"Insane-"))
+        } else if name.contains(".exe") {
+            bytes.starts_with(b"MZ") && has(b"VODKA-BUILD-ID:")
+        } else {
+            has(b"Insane") || has(b"INSANE")
+        };
+        if ours {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 /// Removes `path` if it is a verified launcher self-update backup.
 /// Returns `true` when `path` is gone (or not our backup), `false` if it is
 /// our backup and removal failed (e.g. previous process still exiting).
@@ -1068,6 +1136,37 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(calls, expected, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn test_builds_leave_nothing_behind() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let put = |name: &str, data: &[u8]| fs::write(dir.join(name), data).unwrap();
+        for name in TEST_FILES {
+            let data: &[u8] = match name {
+                n if n.ends_with(".zip") => b"PK\x03\x04 LEGGIMI-TEST.txt",
+                n if n.contains(".exe") => b"MZ VODKA-BUILD-ID:dev;",
+                _ => b"rem Insane.exe",
+            };
+            put(name, data);
+        }
+        cleanup_test_files_in(dir);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), TEST_FILES.len(), "not an installation");
+        put("Insane.exe", b"MZ VODKA-BUILD-ID:dev;");
+        put("Insane-0.9.9-test2-someone.zip", b"PK\x03\x04 LEGGIMI-TEST.txt");
+        put("Insane.exe.mine", b"MZ VODKA-BUILD-ID:dev;");
+        put("log.txt", b"Insane");
+        fs::create_dir(dir.join("mods")).unwrap();
+        cleanup_test_files_in(dir);
+        let mut left: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["Insane.exe", "Insane.exe.mine", "log.txt", "mods"]);
+        // A file of the player's with one of the names stays.
+        put("RIPRISTINA.bat", b"echo mine");
+        put("Insane.exe.prima", b"notes");
+        cleanup_test_files_in(dir);
+        assert!(dir.join("RIPRISTINA.bat").exists() && dir.join("Insane.exe.prima").exists());
     }
 
     #[test]

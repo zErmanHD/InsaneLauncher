@@ -10425,6 +10425,7 @@ impl State {
         if p.indirect.hair_resolve {
             self.note_hair_tables();
         }
+        self.before_reflection_filter(list, p);
         if !self.bind(list, p, true) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Direct, PrepFailure::Bind);
@@ -11550,6 +11551,27 @@ impl State {
         }
     }
 
+    /// Ahead of a dispatch of `p`: FSR Ray Regeneration over the reflections as traced, where `p`
+    /// is the title's spatial filter ([`crate::rayregen::raw`]).
+    fn before_reflection_filter(&mut self, list: &HostList, p: &HostPipeline) {
+        if !p.indirect.rr_hit_distance || !crate::rayregen::active() || !crate::rayregen::raw::on() {
+            return;
+        }
+        let entry = |root: u8, entry: u32| self.resolve_table_resource(true, root, entry * 8);
+        let title = crate::rayregen::raw::Title {
+            radiance: entry(1, 8),
+            hit: entry(1, 2),
+            depth: entry(1, 7),
+            rays: entry(1, 4),
+            motion: entry(0, 66),
+            projection: self.probe_view_words(true, 1, 8, 0, 19),
+            view: self.probe_view_words(true, 1, 88, 0, 51),
+        };
+        if crate::rayregen::raw::before_filter(list, &title) {
+            self.after_foreign(list);
+        }
+    }
+
     /// After a dispatch of `p` is recorded: FSR Ray Regeneration over the
     /// title's reflection temporal resolve ([`crate::rayregen`]), which
     /// reads the textures the resolve's tables name (table `t<root>+<entry>`,
@@ -11557,6 +11579,9 @@ impl State {
     /// their own: the next draw or dispatch sets the title's again.
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
         if !crate::rayregen::active() || !p.stages.iter().any(|s| s.shader.hash == crate::rayregen::RESOLVE) {
+            return;
+        }
+        if crate::rayregen::raw::on() {
             return;
         }
         let entry = |root: u8, entry: u32| self.resolve_table_resource(true, root, entry * 8);
@@ -16240,7 +16265,10 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 PrepPath::Indirect,
             ),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => {
+                self.before_reflection_filter(list, p);
+                self.bind(list, p, true)
+            }
             _ => false,
         };
         if !ran {

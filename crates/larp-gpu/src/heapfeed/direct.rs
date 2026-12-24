@@ -90,25 +90,26 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// Opt-in CPU-mapped card memory (`LARP_HEAP_DIRECT=1|on|true|auto`;
-/// adapted from VGLALALA/vodka-rdna#79, @ddxsuperman). Defaults off: with
-/// every decision under the feed's lock, the queued sharded path measured
-/// higher mean/1%-low FPS and lower P95/P99 latency on 6C/12T CPU-bound city
-/// runs, and the sharded writes in place ([`sharded`]) are not scored yet.
-/// Read once.
+/// CPU-mapped card memory (adapted from VGLALALA/vodka-rdna#79,
+/// @ddxsuperman): on for AMD cards, off for others, `LARP_HEAP_DIRECT=1`/`0`
+/// either way. The sharded writes in place ([`sharded`]) took 75 fps to
+/// 81-83 where the card is the limit (RX 9070 XT, vkd3d-proton), and 67 to
+/// 73 on the move; an RTX 5080 on Windows gained nothing.
 pub(crate) fn wanted() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| requested(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    // The card's maker is asked for each time: it is not known before the host device is.
+    ASKED
+        .get_or_init(|| asked(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
+        .unwrap_or_else(crate::vendor::amd)
 }
 
-fn requested(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        let v = v.trim();
-        v == "1"
-            || v.eq_ignore_ascii_case("auto")
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-    })
+/// What the setting asks for; `None`: the card's default.
+fn asked(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether writes in place are decided on the shards' path:
@@ -792,13 +793,15 @@ mod tests {
     }
 
     #[test]
-    fn direct_is_opt_in_by_default() {
-        assert!(!super::requested(None));
-        for value in ["auto", "1", "on", " TRUE "] {
-            assert!(super::requested(Some(value)), "{value}");
+    fn direct_follows_the_card_unless_asked() {
+        for value in [None, Some(""), Some("auto"), Some("unknown")] {
+            assert_eq!(super::asked(value), None, "{value:?}");
         }
-        for value in ["0", "off", " false ", "OFF", "unknown"] {
-            assert!(!super::requested(Some(value)), "{value}");
+        for value in ["1", "on", " TRUE ", "yes"] {
+            assert_eq!(super::asked(Some(value)), Some(true), "{value}");
+        }
+        for value in ["0", "off", " false ", "OFF", "no"] {
+            assert_eq!(super::asked(Some(value)), Some(false), "{value}");
         }
     }
 

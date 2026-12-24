@@ -1,5 +1,6 @@
 import { closeDropdown, dropdownTarget, syncDropdowns } from './dropdown'
 import { parents } from './pages/settings/sections'
+import { applyFestive } from './festive'
 import { requiredSetupFailure, syncRunnerControls } from './runner-settings'
 import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip } from './actionbar'
 import { applyGraphicsPreset, resetExperimental, undoGraphicsPreset } from './graphics-presets'
@@ -13,7 +14,7 @@ import { updateCrashCard } from './pages/crash-card'
 import { refreshBindings } from './pages/keybinds'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { benchmarkPage } from './pages/benchmark'
-import { modsPage, refreshMods, runModAction } from './pages/mods'
+import { loadCatalog, modsPage, refreshMods, runModAction } from './pages/mods'
 import {
   achievementsPage,
   refreshAchievements,
@@ -211,6 +212,7 @@ function updateSystemBadge(): void {
 }
 
 function updateChrome(): void {
+  applyFestive(!!state.process?.active)
   const profileSelect = el<HTMLSelectElement>('play-profile')
   const profileControls = el<HTMLFieldSetElement>('profile-controls')
   if (profileSelect) profileSelect.disabled = profileEditBlocked()
@@ -424,6 +426,7 @@ const subTabs: Partial<Record<Tab, string[]>> = {
       ? ['Health', 'Runtimes', 'Benchmark', 'Logs']
       : ['Health', 'Runtimes', 'Logs']
   },
+  Mods: ['My mods', 'Discover'],
 }
 
 function primaryTab(): Tab {
@@ -444,6 +447,7 @@ export function selectSub(label: string): void {
   else {
     state.subTab = label
     renderPane()
+    if (label === 'Discover') void loadCatalog()
     el('canvas')?.scrollTo(0, 0)
   }
   document.querySelector<HTMLElement>('[data-sub][aria-selected=true]')?.focus()
@@ -736,6 +740,11 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
   }
   if (name.startsWith('profile-')) return runProfileAction(name)
   switch (name) {
+    case 'catalog-refresh':
+    case 'catalog-install':
+    case 'catalog-remove':
+    case 'catalog-page':
+    case 'catalog-adult':
     case 'mods-refresh':
     case 'mods-open':
     case 'mods-clear':

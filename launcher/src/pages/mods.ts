@@ -1,8 +1,12 @@
+import { confirmAction } from '../confirm'
+import { adultWarning, programWarning, progressText, renderCatalogResults, renderDiscover } from '../discover'
 import { setNotice } from '../feedback'
+import { t } from '../i18n'
 import { renderMods, type ModChange, type ModList } from '../mods'
 import { saveConfig } from '../persistence'
 import { el, isBusyProcess } from '../render'
 import { state } from '../state'
+import type { Catalog, DiscoverView } from '../types'
 import { type Page, views } from '../views'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -80,7 +84,53 @@ async function chooseModFolder(clear: boolean): Promise<void> {
   catch (error) { state.config.paths.modsDir = old; throw error }
 }
 
+const discovering = () => state.tab === 'Mods' && state.subTab === 'Discover'
+
+function discoverView(): DiscoverView {
+  return { ...state.discover, locked: modsLocked() }
+}
+
+async function loadCatalog(refresh = false): Promise<void> {
+  const view = state.discover
+  view.error = ''
+  try {
+    view.catalog = await invoke<Catalog>('mod_catalog', { config: state.config, refresh })
+  } catch (error) {
+    view.error = String(error)
+  }
+  if (discovering()) views.renderPane()
+}
+
+export function redrawCatalog(): void {
+  const results = el('catalog-results')
+  if (results) results.innerHTML = renderCatalogResults(discoverView())
+}
+
+export function drawModProgress(): void {
+  const line = document.querySelector('.catalog-progress')
+  if (line) line.textContent = progressText(state.discover.progress)
+}
+
+async function changeCatalogMod(command: 'install_catalog_mod' | 'remove_catalog_mod', id: string): Promise<void> {
+  const view = state.discover
+  if (view.working || modsLocked()) return
+  const mod = view.catalog?.mods.find(mod => mod.id === id)
+  const programs = command === 'install_catalog_mod' && !!mod?.programs
+  if (programs && (!await confirmAction(t('This mod contains programs'), programWarning(mod), t('Install')) || view.working || modsLocked())) return
+  view.working = id
+  view.progress = undefined
+  setNotice()
+  await changeMods(async () => {
+    try { await invoke(command, { config: state.config, id, programs }) }
+    finally {
+      view.working = ''
+      await loadCatalog()
+    }
+  })
+}
+
 function renderModsPage(): string {
+  if (state.subTab === 'Discover') return renderDiscover(discoverView())
   return renderMods(
     state.mods,
     state.config.paths.modsDir,
@@ -111,7 +161,26 @@ const modsPage: Page = {
 }
 
 async function runModAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
+  const id = triggerBtn?.dataset.mod ?? ''
   switch (name) {
+    case 'catalog-refresh':
+      await loadCatalog(true)
+      break
+    case 'catalog-install':
+      await changeCatalogMod('install_catalog_mod', id)
+      break
+    case 'catalog-remove':
+      await changeCatalogMod('remove_catalog_mod', id)
+      break
+    case 'catalog-adult':
+      if (!state.discover.adult && !await confirmAction(t('Mods for adults (18+)'), adultWarning(), t('I am 18 or older'))) break
+      state.discover.adult = !state.discover.adult
+      if (discovering()) views.renderPane()
+      break
+    case 'catalog-page':
+      try { await invoke('open_mod_page', { id }) }
+      catch (error) { setNotice(error, true) }
+      break
     case 'mods-refresh':
       await refreshMods()
       break
@@ -125,4 +194,4 @@ async function runModAction(name: string, triggerBtn?: HTMLButtonElement): Promi
   }
 }
 
-export { changeMods, modsPage, refreshMods, runModAction, setMod }
+export { changeMods, loadCatalog, modsPage, refreshMods, runModAction, setMod }

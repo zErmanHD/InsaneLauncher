@@ -10,6 +10,7 @@ import {
 } from '../../palette'
 import { isAmdGpu, isNvidiaGpu, renderFieldByKey, renderLaunchFieldRow, renderPathSettingRow, tx } from '../../render'
 import { renderUiScaleControl } from '../../scale'
+import { renderFestiveControl } from '../../festive'
 import { state } from '../../state'
 import { esc } from '../../ui'
 import { renderKeybindsTab } from '../keybinds'
@@ -88,6 +89,13 @@ function renderAppearanceSection(): string {
               <span id="palette-trigger-name">${esc(custom ? t('{0} (Custom)', t(preset.name)) : t(preset.name))}</span>
             </button>
           </div>
+        </div>
+        <div class="setting-row" data-row-key="festive">
+          <div class="setting-info">
+            <label class="setting-label" for="launcher-festive">${esc(t('Christmas decorations'))}</label>
+            <p class="setting-desc">${esc(t('Snow and lights in the launcher from 1 December to 6 January.'))}</p>
+          </div>
+          <div class="setting-control-cell">${renderFestiveControl()}</div>
         </div>
       </div>
     </div>`

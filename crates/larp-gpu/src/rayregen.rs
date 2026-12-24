@@ -50,6 +50,7 @@
 //! motion vectors' scale.
 
 mod pass;
+pub(crate) mod raw;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};

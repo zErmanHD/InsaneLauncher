@@ -90,34 +90,9 @@ fn unix_now() -> i64 {
 }
 
 fn builtin_catalog() -> Vec<AchievementDef> {
-    const SPECS: &[(&str, u32, bool)] = &[
-        ("1", 5, true), ("2", 20, true), ("3", 20, true), ("4", 20, true), ("5", 20, true),
-        ("6", 50, true), ("7", 10, true), ("8", 25, true), ("9", 15, true), ("10", 15, true),
-        ("11", 25, true), ("12", 25, true), ("13", 100, false), ("14", 40, false), ("15", 20, false),
-        ("16", 40, false), ("17", 15, false), ("18", 20, false), ("19", 10, false), ("20", 10, false),
-        ("21", 15, true), ("22", 15, true), ("23", 15, true), ("24", 30, false), ("25", 20, true),
-        ("26", 15, true), ("27", 10, false), ("28", 15, true), ("29", 30, false), ("30", 30, false),
-        ("31", 5, false), ("32", 20, false), ("33", 20, false), ("34", 20, false), ("35", 10, false),
-        ("36", 10, true), ("37", 10, true), ("38", 10, false), ("39", 40, false), ("40", 10, false),
-        ("41", 20, false), ("42", 20, false), ("43", 5, true), ("44", 5, true), ("45", 5, true),
-        ("46", 5, true), ("47", 5, true), ("48", 5, true), ("49", 5, true), ("50", 5, true),
-        ("51", 20, false), ("52", 15, false), ("53", 15, false), ("54", 15, false), ("1000", 0, false),
-    ];
-    SPECS
-        .iter()
-        .map(|&(id, gs, hidden)| AchievementDef {
-            id: id.into(),
-            name: format!("Achievement #{id}"),
-            description: "Unlocked in the title.".into(),
-            locked_description: if hidden {
-                "Keep playing to reveal this achievement.".into()
-            } else {
-                "Complete the requirement in the title.".into()
-            },
-            gamerscore: gs,
-            hidden,
-        })
-        .collect()
+    // The runner's own list, so that both show the same.
+    serde_json::from_str(include_str!("../../../crates/larp-hle/src/achievements_catalog.json"))
+        .expect("the built-in achievement list is valid")
 }
 
 /// A missing file is an empty store. An unreadable or damaged one is an error,
@@ -209,17 +184,17 @@ pub fn list(data_dir: &Path) -> Result<AchievementsSummary> {
             unlocked += 1;
             gamerscore_unlocked = gamerscore_unlocked.saturating_add(def.gamerscore);
         }
-        let name = if def.hidden && !state.unlocked && catalog_populated {
+        let name = if def.hidden && !state.unlocked {
             "Secret Achievement".into()
         } else {
             def.name.clone()
         };
         let description = if state.unlocked {
             def.description.clone()
-        } else if !def.locked_description.is_empty() {
-            def.locked_description.clone()
         } else if def.hidden {
             "Keep playing to reveal this achievement.".into()
+        } else if !def.locked_description.is_empty() {
+            def.locked_description.clone()
         } else {
             def.description.clone()
         };
@@ -461,6 +436,9 @@ mod tests {
         assert_eq!(summary.gamerscore_unlocked, 0);
         assert_eq!(summary.percent, 0);
         assert!(!summary.catalog_populated);
+        assert!(summary.items.iter().all(|i| !i.name.starts_with("Achievement #")));
+        let hidden: Vec<_> = summary.items.iter().filter(|i| i.hidden).collect();
+        assert!(!hidden.is_empty() && hidden.iter().all(|i| i.name == "Secret Achievement"));
     }
 
     #[test]

@@ -35,7 +35,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
     ['Owned content', ['ultimateEdition', 'viceCityPack']],
   ],
   launcher: [
-    ['Appearance', ['language', 'uiScale', 'theme', 'palette']],
+    ['Appearance', ['language', 'uiScale', 'theme', 'palette', 'festive']],
     ['Behavior', ['autoMinimize', 'autoRuntimes', 'rememberWindowState', 'desktopShortcut', 'version']],
     ['Folders', ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']],
   ],

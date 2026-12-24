@@ -124,37 +124,29 @@ pub fn format_iso8601(unix_secs: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-/// Built-in 55 GTA VI achievements (IDs, Gamerscore totaling 1000G, hidden flags).
-/// Overridden automatically when `achievements_catalog.json` is present.
+/// The title's 55 achievements; the launcher has the same file.
+/// `achievements_catalog.json` in the data folder takes its place when present.
+const BUILTIN: &str = include_str!("achievements_catalog.json");
+
 fn builtin_catalog() -> Vec<AchievementDef> {
-    const SPECS: &[(&str, u32, bool)] = &[
-        ("1", 5, true), ("2", 20, true), ("3", 20, true), ("4", 20, true), ("5", 20, true),
-        ("6", 50, true), ("7", 10, true), ("8", 25, true), ("9", 15, true), ("10", 15, true),
-        ("11", 25, true), ("12", 25, true), ("13", 100, false), ("14", 40, false), ("15", 20, false),
-        ("16", 40, false), ("17", 15, false), ("18", 20, false), ("19", 10, false), ("20", 10, false),
-        ("21", 15, true), ("22", 15, true), ("23", 15, true), ("24", 30, false), ("25", 20, true),
-        ("26", 15, true), ("27", 10, false), ("28", 15, true), ("29", 30, false), ("30", 30, false),
-        ("31", 5, false), ("32", 20, false), ("33", 20, false), ("34", 20, false), ("35", 10, false),
-        ("36", 10, true), ("37", 10, true), ("38", 10, false), ("39", 40, false), ("40", 10, false),
-        ("41", 20, false), ("42", 20, false), ("43", 5, true), ("44", 5, true), ("45", 5, true),
-        ("46", 5, true), ("47", 5, true), ("48", 5, true), ("49", 5, true), ("50", 5, true),
-        ("51", 20, false), ("52", 15, false), ("53", 15, false), ("54", 15, false), ("1000", 0, false),
-    ];
-    SPECS
-        .iter()
-        .map(|&(id, gs, hidden)| AchievementDef {
-            id: id.into(),
-            name: format!("Achievement #{id}"),
-            description: "Unlocked in the title.".into(),
-            locked_description: if hidden {
-                "Keep playing to reveal this achievement.".into()
-            } else {
-                "Complete the requirement in the title.".into()
-            },
-            gamerscore: gs,
-            hidden,
-        })
-        .collect()
+    parse_catalog(BUILTIN).unwrap_or_default()
+}
+
+fn parse_catalog(text: &str) -> Option<Vec<AchievementDef>> {
+    let JVal::Arr(arr) = Parser::new(text).parse_val()? else { return None };
+    Some(
+        arr.iter()
+            .filter_map(|v| {
+                let id = v.get("id")?.as_str()?.to_owned();
+                let name = v.get("name")?.as_str()?.to_owned();
+                let description = v.get("description").and_then(JVal::as_str).unwrap_or("").to_owned();
+                let locked_description = v.get("locked_description").and_then(JVal::as_str).unwrap_or("").to_owned();
+                let gamerscore = v.get("gamerscore").and_then(JVal::as_u64).unwrap_or(15) as u32;
+                let hidden = v.get("hidden").and_then(JVal::as_bool).unwrap_or(false);
+                Some(AchievementDef { id, name, description, locked_description, gamerscore, hidden })
+            })
+            .collect(),
+    )
 }
 
 // --- Minimal zero-dependency JSON parser & serializer ------------------------
@@ -373,20 +365,8 @@ fn load_catalog_from(paths: &[PathBuf]) -> BTreeMap<String, AchievementDef> {
     let mut map = BTreeMap::new();
     for path in paths {
         if let Ok(text) = std::fs::read_to_string(path)
-            && let Some(JVal::Arr(arr)) = Parser::new(&text).parse_val()
+            && let Some(parsed) = parse_catalog(&text)
         {
-            let parsed: Vec<AchievementDef> = arr
-                .iter()
-                .filter_map(|v| {
-                    let id = v.get("id")?.as_str()?.to_owned();
-                    let name = v.get("name")?.as_str()?.to_owned();
-                    let description = v.get("description").and_then(JVal::as_str).unwrap_or("").to_owned();
-                    let locked_description = v.get("locked_description").and_then(JVal::as_str).unwrap_or("").to_owned();
-                    let gamerscore = v.get("gamerscore").and_then(JVal::as_u64).unwrap_or(15) as u32;
-                    let hidden = v.get("hidden").and_then(JVal::as_bool).unwrap_or(false);
-                    Some(AchievementDef { id, name, description, locked_description, gamerscore, hidden })
-                })
-                .collect();
             if parsed.iter().any(|d| !d.name.trim().is_empty() && d.name != format!("Achievement #{}", d.id)) {
                 for def in parsed {
                     map.insert(def.id.clone(), def);
@@ -803,5 +783,6 @@ mod tests {
         assert_eq!(cat.len(), 55);
         let gs: u32 = cat.iter().map(|a| a.gamerscore).sum();
         assert_eq!(gs, 1000);
+        assert!(cat.iter().all(|a| !a.name.is_empty() && !a.name.starts_with("Achievement #")));
     }
 }

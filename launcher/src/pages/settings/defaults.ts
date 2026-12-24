@@ -7,6 +7,7 @@ import { applyThemeToDocument, buildThemeForPreset, detectActivePreset, hasCusto
 import { flushSettingWrites, saveConfig } from '../../persistence'
 import { isFieldModified, tx } from '../../render'
 import { applyUiScale, readUiScale, writeUiScale } from '../../scale'
+import { applyFestive, readFestive, writeFestive } from '../../festive'
 import { state } from '../../state'
 import { views } from '../../views'
 import { persistBindings, refreshBindings } from '../keybinds'
@@ -28,6 +29,8 @@ export function changedSettings(sections: Section[]): Set<string> {
         if (state.config.language !== 'auto') changed.add(key)
       } else if (key === 'uiScale') {
         if (readUiScale() !== 'auto') changed.add(key)
+      } else if (key === 'festive') {
+        if (!readFestive()) changed.add(key)
       } else if (key === 'rememberWindowState') {
         if (state.config.rememberWindowState === false) changed.add(key)
       } else if (key === 'bindings' || key === 'shaderReplace') {
@@ -144,6 +147,10 @@ export async function resetSetting(key: string, hooks: ResetHooks): Promise<void
   } else if (key === 'uiScale') {
     writeUiScale('auto')
     await applyUiScale()
+    flashSaved(t('Saved'))
+  } else if (key === 'festive') {
+    writeFestive(true)
+    applyFestive(!!state.process?.active)
     flashSaved(t('Saved'))
   } else if (key === 'theme') {
     state.config.theme = buildThemeForPreset('ember')

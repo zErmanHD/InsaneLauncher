@@ -199,7 +199,7 @@ function defaultText(row: HTMLElement, key: string): string {
       ? bindingDefaults[key as keyof typeof bindingDefaults]
       : undefined
   if (typeof value === 'boolean') return switchLabels(key)[Number(value)]
-  if (key === 'rememberWindowState') return t('On')
+  if (key === 'rememberWindowState' || key === 'festive') return t('On')
   if (key === 'theme') return t('VODKA')
   if (key === 'preset') return t('Balanced')
   if (row.querySelector('[data-slider]')) return formatSliderReadout(key, 'default').text

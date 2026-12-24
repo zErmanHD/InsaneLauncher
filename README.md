@@ -78,7 +78,8 @@ cargo +1.98.1 xwin build --release --target x86_64-pc-windows-msvc
 **Insane** is maintained by **InsaneTeam** (`zErmanHD` & `Antigravity`) and builds upon the open-source work of the GTA VI PC community:
 
 - **[VODKA (`skuza-oss/vodka`)](https://github.com/skuza-oss/vodka)** — Upstream runtime, D3D12 translation layer, shader compiler, and Tauri launcher foundation.
-- **[PengVIn (Radicle)](https://radicle.network/nodes/oak.radicle.garden/rad%3Az2K8fticzSEZb5PF9YDFk2GHY3V3b)** — Inspiration and reference for AMD Multi-Frame Generation pacing, visual fidelity tuning, achievements, and Spotify in-game radio (original Linux-only project).
+- **[PengVIn (Radicle)](https://radicle.network/nodes/oak.radicle.garden/rad%3Az2K8fticzSEZb5PF9YDFk2GHY3V3b)** — FSR Ray Regeneration on unfiltered reflections (ported code, GPL-3.0-or-later); inspiration and reference for AMD Multi-Frame Generation pacing, visual fidelity tuning, achievements, and Spotify in-game radio (original Linux-only project).
+- **[aVIary (`CrumbleCode/aVIary`)](https://github.com/CrumbleCode/aVIary)** — The signed mod list behind Mods, Discover, and the model for its install rules (MIT).
 - **[larp-more-better (`larp-more-better/larp-more-better`)](https://github.com/larp-more-better/larp-more-better)** — Reference for `D16_S8` depth-bias scaling (`LARP_D16_BIAS`) and `mimalloc` 2 MB Large Pages tuning.
 - **[LarpCity (`larpcity/larp`)](https://github.com/larpcity/larp)** — Original Linux scripts, mod loader, and gameplay hooks integrated via upstream VODKA.
 

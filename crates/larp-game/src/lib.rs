@@ -36,6 +36,8 @@ pub struct KnownBuild {
     pub denoiser_histories: &'static [CodePatch],
     /// What the title keeps of an earlier quality level after a change of level.
     pub level_leftovers: &'static [CodePatch],
+    /// The loop a thread waits for its turn in a shared ring by (`turnwait` in the runner).
+    pub turn_wait: usize,
 }
 
 /// Builds for which we have checked denoiser offsets.
@@ -102,6 +104,7 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         // mov r15d, esi
         write: &[0x41, 0x89, 0xf7, 0x0f, 0x1f, 0x40, 0x00],
     }],
+    turn_wait: 0x24_26c3,
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.

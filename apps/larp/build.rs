@@ -65,12 +65,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "InsaneTeam\0"
             VALUE "FileDescription", "Insane\0"
-            VALUE "FileVersion", "0.9.10.0\0"
+            VALUE "FileVersion", "1.0.0.0\0"
             VALUE "InternalName", "Insane\0"
             VALUE "LegalCopyright", "InsaneTeam\0"
             VALUE "OriginalFilename", "Insane.exe\0"
             VALUE "ProductName", "Insane\0"
-            VALUE "ProductVersion", "0.9.10.0\0"
+            VALUE "ProductVersion", "1.0.0.0\0"
         END
     END
     BLOCK "VarFileInfo"

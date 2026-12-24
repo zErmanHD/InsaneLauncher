@@ -971,18 +971,8 @@ pub(crate) fn gather(
     })
 }
 
-/// The guides FSR Ray Regeneration takes ([`crate::rayregen`]), made by the
-/// same conversion as Ray Reconstruction's from the G-buffer the title
-/// bound this frame at `render`: linear diffuse albedo, integrated specular
-/// albedo (`EnvBRDFApprox2`) and world normals with linear roughness in
-/// alpha, each `RGBA16F`. Not tied to DLSS: asked for where Ray
-/// Reconstruction is not ready (the two never run in one session, one being
-/// NVIDIA's and the other AMD's, and share the conversion's targets).
-pub(crate) fn denoiser_guides(
-    list: &HostList,
-    render: [u32; 2],
-    view: View,
-) -> Result<(ID3D12Resource, ID3D12Resource, ID3D12Resource), String> {
+/// The G-buffer the title bound for `render`, and how its textures are read.
+fn denoiser_gbuffer(render: [u32; 2]) -> Result<(&'static Map, gbuffer::Bound), String> {
     let map = match map() {
         None => return Err("LARP_RR_GBUFFER=none disables G-buffer detection".to_owned()),
         Some(Err(why)) => return Err(format!("LARP_RR_GBUFFER invalid: {why}")),
@@ -997,6 +987,40 @@ pub(crate) fn denoiser_guides(
     if !fresh.contains(&bound.frame) {
         return Err(format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
+    Ok((map, bound))
+}
+
+/// The title's normals with gloss and its specular color as they are, for the traced reflections'
+/// pass of FSR Ray Regeneration (`crate::rayregen::raw`), which decodes them itself.
+pub(crate) fn denoiser_materials(list: &HostList, render: [u32; 2]) -> Result<(ID3D12Resource, ID3D12Resource), String> {
+    let (map, bound) = denoiser_gbuffer(render)?;
+    if map.normals_kind != Normals::Oct24
+        || map.specular_kind != Specular::F0Squared
+        || !matches!(map.roughness, Roughness::Gloss(slot) if slot == map.normals)
+    {
+        return Err("LARP_RR_GBUFFER is not the built-in map".to_owned());
+    }
+    let mut held = Vec::new();
+    let mut get = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
+        let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
+        prepared_texture(list, addr, name, &mut held, render)
+    };
+    Ok((get(map.normals, "normals")?, get(map.specular, "specular")?))
+}
+
+/// The guides FSR Ray Regeneration takes ([`crate::rayregen`]), made by the
+/// same conversion as Ray Reconstruction's from the G-buffer the title
+/// bound this frame at `render`: linear diffuse albedo, integrated specular
+/// albedo (`EnvBRDFApprox2`) and world normals with linear roughness in
+/// alpha, each `RGBA16F`. Not tied to DLSS: asked for where Ray
+/// Reconstruction is not ready (the two never run in one session, one being
+/// NVIDIA's and the other AMD's, and share the conversion's targets).
+pub(crate) fn denoiser_guides(
+    list: &HostList,
+    render: [u32; 2],
+    view: View,
+) -> Result<(ID3D12Resource, ID3D12Resource, ID3D12Resource), String> {
+    let (map, bound) = denoiser_gbuffer(render)?;
     let mut held = Vec::new();
     let mut get = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;

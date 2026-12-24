@@ -353,3 +353,52 @@ export interface AchievementsSummary {
   catalogPopulated: boolean
   items: AchievementItem[]
 }
+
+export interface CatalogMod {
+  id: string
+  name: string
+  author: string
+  homepage: boolean
+  license: string | null
+  category: string[]
+  summary: string
+  howTo: string
+  image: string | null
+  version: string
+  released: string
+  size: number
+  downloads: number | null
+  works: boolean
+  installable: boolean
+  blocked: 'installer' | 'setup' | 'included' | 'hook' | 'needs' | null
+  /** Set when it places programs: those known by name. */
+  programs: string[] | null
+  /** Programs the player starts, not the mod. */
+  start: string[]
+  adult: boolean
+  needs: string[]
+  installed: string | null
+  update: boolean
+  broken: boolean
+}
+export interface Catalog {
+  generated: string
+  stale: boolean
+  mods: CatalogMod[]
+}
+export interface ModProgress {
+  name: string
+  done: number
+  total: number
+}
+export interface DiscoverView {
+  catalog: Catalog | undefined
+  search: string
+  filter: string
+  /** The mod being installed or removed. */
+  working: string
+  progress: ModProgress | undefined
+  error: string
+  locked: boolean
+  adult: boolean
+}

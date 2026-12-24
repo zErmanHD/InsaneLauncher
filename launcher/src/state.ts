@@ -1,3 +1,4 @@
+import type { DiscoverView } from './types'
 import type { DiagnosticStatus } from './api/diagnostics'
 import type { CurrentSaves, SaveBackup } from './api/saves'
 import { type ModList } from './mods'
@@ -114,6 +115,7 @@ class LauncherState {
   mods: ModList | undefined
   modsBusy = false
   modsRequest = 0
+  discover: Omit<DiscoverView, 'locked'> = { catalog: undefined, search: '', filter: 'all', working: '', progress: undefined, error: '', adult: false }
   setupChecks: SetupCheck[] = []
   recheckCore = false
   setupLoading = false

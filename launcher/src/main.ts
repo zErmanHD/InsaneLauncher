@@ -62,6 +62,9 @@ import { refreshSettings, saveConfig, saveTitleSetting } from './persistence'
 import { el, formatTimestamp, shaderFolderIssue } from './render'
 import { beginPreparation, finishPreparation } from './preparation'
 import { applyUiScale, writeUiScale } from './scale'
+import { writeFestive } from './festive'
+import type { ModProgress } from './types'
+import { drawModProgress, redrawCatalog } from './pages/mods'
 import {
   app,
   applyTokenColorChange,
@@ -109,6 +112,8 @@ import './style.css'
 import './shell.css'
 import './redesign.css'
 import './brand-dawn.css'
+import './festive.css'
+import './discover.css'
 import { showRow, stepRow } from './pages/settings/selector'
 
 function wireEvents(): void {
@@ -277,6 +282,11 @@ function wireEvents(): void {
       void changeMods(() => setMod(action, checked))
     } else if (target.dataset.autoscroll && target instanceof HTMLInputElement) {
       setAutoScroll(target.checked)
+    } else if (target.dataset.launcher === 'festive' && target instanceof HTMLInputElement) {
+      writeFestive(target.checked)
+      updateChrome()
+      if (state.changedOnly) drawSettingsTabContent()
+      else syncSettingsCounts()
     } else if (target.dataset.launcher === 'rememberWindowState' && target instanceof HTMLInputElement) {
       void setWindowPreference(target).then(() => {
         if (state.tab !== 'Settings') return
@@ -285,6 +295,9 @@ function wireEvents(): void {
       })
     } else if (target.dataset.kbRange && state.changedOnly) {
       drawSettingsTabContent()
+    } else if (target.id === 'catalog-filter') {
+      state.discover.filter = target.value
+      redrawCatalog()
     } else if (target.dataset.launcherLanguage) {
       void changeLanguage(target.value).catch(error => setNotice(error, true))
     } else if (target.dataset.path) {
@@ -326,6 +339,9 @@ function wireEvents(): void {
     } else if (target.id === 'setting-search') {
       state.search = target.value
       redrawFilteredSettings()
+    } else if (target.id === 'catalog-search') {
+      state.discover.search = target.value
+      redrawCatalog()
     } else if (target.id === 'achievements-search') {
       state.achievementsSearch = target.value
       redrawAchievementList()
@@ -600,6 +616,10 @@ async function main(): Promise<void> {
       state.runtimeProgress = payload
       updateTopbarLiveChip()
       if (state.tab === 'System' || state.tab === 'Settings') drawRuntimeProgress()
+    }),
+    listen<ModProgress>('mod-progress', ({ payload }) => {
+      state.discover.progress = payload
+      drawModProgress()
     }),
     listen<UpdateProgress>('update-progress', ({ payload }) => {
       state.updateProgress = payload

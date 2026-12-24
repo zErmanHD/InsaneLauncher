@@ -4,6 +4,7 @@ mod achievements;
 mod benchmark;
 mod bindings;
 mod budget;
+mod catalog;
 mod config;
 mod cpu;
 mod diagnostics;
@@ -948,12 +949,49 @@ fn toggle_mod(state: State<'_, Launcher>, config: Config, path: PathBuf, enabled
 
 #[tauri::command]
 fn toggle_vise(state: State<'_, Launcher>, config: Config, enabled: bool) -> Reply<()> {
-    change_mod(&state, || mods::set_vise_enabled(&config, enabled))
+    change_mod(&state, || mods::set_vise_enabled(&config, enabled).and_then(|()| catalog::vise_changed(&config)))
 }
 
 #[tauri::command]
 fn toggle_vise_item(state: State<'_, Launcher>, config: Config, kind: String, name: String, enabled: bool) -> Reply<()> {
     change_mod(&state, || mods::set_vise_item_enabled(&config, &kind, &name, enabled))
+}
+
+async fn catalog_task<T: Send + 'static>(
+    state: State<'_, Launcher>,
+    task: impl FnOnce(&Launcher, &std::path::Path) -> Reply<T> + Send + 'static,
+) -> Reply<T> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || task(&state, &state.base.join("mod-catalog")))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn mod_catalog(state: State<'_, Launcher>, config: Config, refresh: bool) -> Reply<catalog::Catalog> {
+    catalog_task(state, move |_, cache| reply(catalog::list(&config, cache, refresh))).await
+}
+
+#[tauri::command]
+async fn install_catalog_mod(app: AppHandle, state: State<'_, Launcher>, config: Config, id: String, programs: bool) -> Reply<()> {
+    catalog_task(state, move |state, cache| {
+        change_mod(state, || {
+            catalog::install(&config, cache, &id, programs, &|name, done, total| {
+                let _ = tauri::Emitter::emit(&app, "mod-progress", serde_json::json!({ "name": name, "done": done, "total": total }));
+            })
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn remove_catalog_mod(state: State<'_, Launcher>, config: Config, id: String) -> Reply<()> {
+    catalog_task(state, move |state, _| change_mod(state, || catalog::remove(&config, &id))).await
+}
+
+#[tauri::command]
+async fn open_mod_page(state: State<'_, Launcher>, id: String) -> Reply<()> {
+    catalog_task(state, move |_, cache| reply(catalog::homepage(cache, &id).and_then(|url| platform::open(url.as_ref())))).await
 }
 
 #[tauri::command]
@@ -1025,7 +1063,10 @@ fn setup_launcher(app: &AppHandle) -> Result<()> {
     let base = platform::base_dir(&shortcut::launcher_path(app)?, || Ok(app.path().app_config_dir()?))?;
     app.manage(Launcher::new(base));
     instance::enter(app)?;
-    if platform::UPDATES { updater::cleanup_old_launcher(); }
+    if platform::UPDATES {
+        updater::cleanup_old_launcher();
+        updater::cleanup_test_files();
+    }
     let play = std::env::args_os().nth(1).is_some_and(|arg| arg == quick_play::ARG);
     quick_play::start(app, play)
 }
@@ -1140,6 +1181,10 @@ fn main() {
             list_mods,
             check_mods_dir,
             toggle_mod,
+            mod_catalog,
+            install_catalog_mod,
+            remove_catalog_mod,
+            open_mod_page,
             open_mods_folder,
             toggle_vise,
             toggle_vise_item,

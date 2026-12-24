@@ -492,6 +492,21 @@ fn around_resource(resource: *mut core::ffi::c_void, sub: [u32; 6], layout: u32,
     ]
 }
 
+/// As [`around`], into `LAYOUT_UNORDERED_ACCESS` for a compute pass's writes.
+pub(crate) fn uav_around(texture: &ID3D12Resource, layout: u32) -> [Texture; 2] {
+    let (sync, held) = resting_scope(layout, scoped_barriers());
+    let (resource, sub) = (texture.as_raw(), [0; 6]);
+    let (uav, compute) = (LAYOUT_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING);
+    [
+        Texture {
+            sync: [SYNC_ALL, compute], access: [held, ACCESS_UNORDERED_ACCESS], layout: [layout, uav], resource, sub, flags: 0,
+        },
+        Texture {
+            sync: [compute, sync], access: [ACCESS_UNORDERED_ACCESS, held], layout: [uav, layout], resource, sub, flags: 0,
+        },
+    ]
+}
+
 /// Transitions all subresources of a `LAYOUT_SHADER_RESOURCE` texture into
 /// `LAYOUT_UNORDERED_ACCESS` for compute writes and back to `LAYOUT_SHADER_RESOURCE`.
 pub(crate) fn srv_to_uav_around(texture: &ID3D12Resource) -> [Texture; 2] {

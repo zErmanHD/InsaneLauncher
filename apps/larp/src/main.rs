@@ -25,6 +25,8 @@ mod spotify_radio;
 mod subrender;
 mod shader_manifest;
 mod translate;
+mod turnwait;
+mod pauseexit;
 mod weather;
 
 use std::path::PathBuf;

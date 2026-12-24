@@ -148,11 +148,18 @@ void main(uint3 id : SV_DispatchThreadID) {
 enum Program {
     Pack,
     Encode,
+    Prepare,
+    Compose,
 }
 
 impl Program {
     fn source(self) -> String {
-        format!("#define ENCODE {}\n{SOURCE}", u32::from(self == Program::Encode))
+        match self {
+            Program::Pack | Program::Encode => format!("#define ENCODE {}\n{SOURCE}", u32::from(self == Program::Encode)),
+            Program::Prepare | Program::Compose => {
+                format!("#define PREPARE {}\n{}", u32::from(self == Program::Prepare), include_str!("raw.hlsl"))
+            }
+        }
     }
 }
 
@@ -187,9 +194,13 @@ fn compile(device: &ID3D12Device, program: Program) -> Result<Made, String> {
 fn made(device: &ID3D12Device, program: Program) -> Result<&'static Made, String> {
     static PACK: OnceLock<Result<Made, String>> = OnceLock::new();
     static ENCODE: OnceLock<Result<Made, String>> = OnceLock::new();
+    static PREPARE: OnceLock<Result<Made, String>> = OnceLock::new();
+    static COMPOSE: OnceLock<Result<Made, String>> = OnceLock::new();
     let cell = match program {
         Program::Pack => &PACK,
         Program::Encode => &ENCODE,
+        Program::Prepare => &PREPARE,
+        Program::Compose => &COMPOSE,
     };
     cell.get_or_init(|| compile(device, program)).as_ref().map_err(Clone::clone)
 }
@@ -219,7 +230,7 @@ const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
 
 /// A texture of ours in `LAYOUT_SHADER_RESOURCE`, counted in the memory
 /// account until it is destroyed.
-fn create_texture(device: &ID3D12Device, size: [u32; 2]) -> windows::core::Result<ID3D12Resource> {
+fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: a committed texture made in `D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE`.
     unsafe {
@@ -232,7 +243,7 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2]) -> windows::core::Resul
                 Height: size[1],
                 DepthOrArraySize: 1,
                 MipLevels: 1,
-                Format: FORMAT,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 ..Default::default()
@@ -256,7 +267,7 @@ pub(super) fn targets(size: [u32; 2]) -> Result<Targets, String> {
         return Ok(t.clone());
     }
     held.0 = None;
-    let make = || create_texture(&host.device, size).map_err(|e| format!("{}x{} denoiser texture: {e}", size[0], size[1]));
+    let make = || create_texture(&host.device, size, FORMAT).map_err(|e| format!("{}x{} denoiser texture: {e}", size[0], size[1]));
     let t = Targets { size, signal: make()?, normals: make()?, denoised: make()? };
     tracing::info!(size = format_args!("{}x{}", size[0], size[1]), "FSR Ray Regeneration: its textures made");
     held.0 = Some(t.clone());
@@ -265,13 +276,15 @@ pub(super) fn targets(size: [u32; 2]) -> Result<Targets, String> {
 
 pub(super) fn release_targets() {
     let t = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take();
+    let raw = RAW_TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     let r = RING.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     drop(t);
+    drop(raw);
     drop(r);
 }
 
-/// The views of one pass: three shader resource views and two unordered.
-const VIEWS: u32 = 5;
+/// The most views of one pass: seven shader resource views and five unordered ([`prepare`]).
+const VIEWS: u32 = 12;
 const RING_SLOTS: usize = 16;
 const RING_MOST: usize = 64;
 
@@ -361,8 +374,8 @@ fn views_slot(list: &HostList, device: &ID3D12Device) -> Result<(ID3D12Descripto
 fn views(
     list: &HostList,
     device: &ID3D12Device,
-    reads: [Option<(&ID3D12Resource, DXGI_FORMAT)>; 3],
-    writes: [Option<(&ID3D12Resource, DXGI_FORMAT)>; 2],
+    reads: &[Option<(&ID3D12Resource, DXGI_FORMAT)>],
+    writes: &[Option<(&ID3D12Resource, DXGI_FORMAT)>],
 ) -> Result<D3D12_GPU_DESCRIPTOR_HANDLE, String> {
     let (heap, slot) = views_slot(list, device)?;
     // SAFETY: a shader-visible ring slot not held by any running list, writing live views.
@@ -386,7 +399,7 @@ fn views(
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
-            device.CreateUnorderedAccessView(write.map(|w| w.0), None, Some(&desc), at(3 + i));
+            device.CreateUnorderedAccessView(write.map(|w| w.0), None, Some(&desc), at(reads.len() + i));
         }
         list.keep(&heap);
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -408,6 +421,10 @@ fn run(list: &HostList, made: &Made, table: D3D12_GPU_DESCRIPTOR_HANDLE, size: [
         _ => (0u32, 0u32, 0u32, 0u32, 0u32),
     };
     let words = [size[0], size[1], has_hit, hit_max_x, hit_max_y, hit_scale_x, hit_scale_y, 0];
+    dispatch(list, made, table, size, &words);
+}
+
+fn dispatch(list: &HostList, made: &Made, table: D3D12_GPU_DESCRIPTOR_HANDLE, size: [u32; 2], words: &[u32]) {
     list.note_gpu_work();
     // SAFETY: an open host list, our heap set, a compiled root signature and pipeline.
     unsafe {
@@ -441,12 +458,12 @@ pub(super) fn pack(list: &HostList, targets: &Targets, inputs: &PackInputs<'_>) 
     let table = views(
         list,
         &host.device,
-        [
+        &[
             Some((inputs.radiance, format(inputs.radiance))),
             inputs.hit.map(|h| (h, format(h))),
             Some((inputs.normals, FORMAT)),
         ],
-        [Some((&targets.signal, FORMAT)), Some((&targets.normals, FORMAT))],
+        &[Some((&targets.signal, FORMAT)), Some((&targets.normals, FORMAT))],
     )?;
     list.keep(&targets.signal);
     list.keep(&targets.normals);
@@ -474,12 +491,12 @@ pub(super) fn encode(
     let table = views(
         list,
         &host.device,
-        [
+        &[
             Some((&targets.denoised, FORMAT)),
             Some((&targets.signal, FORMAT)),
             Some((&targets.normals, FORMAT)),
         ],
-        [Some((history, DXGI_FORMAT_R32_UINT)), None],
+        &[Some((history, DXGI_FORMAT_R32_UINT)), None],
     )?;
     list.keep(&targets.denoised);
     list.keep(&targets.signal);
@@ -493,13 +510,145 @@ pub(super) fn encode(
     Ok(())
 }
 
+/// The textures of the traced reflections' passes ([`super::raw`]), which keep their contents from
+/// frame to frame: the denoiser's five inputs and its output.
+#[derive(Clone)]
+pub(super) struct RawTargets {
+    size: [u32; 2],
+    pub depth: ID3D12Resource,
+    pub motion: ID3D12Resource,
+    pub normals: ID3D12Resource,
+    pub albedo: ID3D12Resource,
+    pub noisy: ID3D12Resource,
+    pub filtered: ID3D12Resource,
+}
+
+struct HeldRawTargets(Option<RawTargets>);
+// SAFETY: D3D12 resources are free-threaded; reached under `RAW_TARGETS`' lock.
+unsafe impl Send for HeldRawTargets {}
+static RAW_TARGETS: Mutex<HeldRawTargets> = Mutex::new(HeldRawTargets(None));
+
+pub(super) fn raw_targets(size: [u32; 2]) -> Result<RawTargets, String> {
+    let host = crate::host::host().ok_or("no host device")?;
+    let mut held = RAW_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = held.0.as_ref().filter(|t| t.size == size) {
+        return Ok(t.clone());
+    }
+    held.0 = None;
+    let make = |format| {
+        create_texture(&host.device, size, format).map_err(|e| format!("{}x{} denoiser texture: {e}", size[0], size[1]))
+    };
+    let t = RawTargets {
+        size,
+        depth: make(DXGI_FORMAT_R32_FLOAT)?,
+        motion: make(FORMAT)?,
+        normals: make(FORMAT)?,
+        albedo: make(FORMAT)?,
+        noisy: make(FORMAT)?,
+        filtered: make(FORMAT)?,
+    };
+    tracing::info!(size = format_args!("{}x{}", size[0], size[1]), "FSR Ray Regeneration: textures for the traced reflections made");
+    held.0 = Some(t.clone());
+    Ok(t)
+}
+
+/// `raw.hlsl`'s constants.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct RawConstants {
+    pub size: [u32; 2],
+    pub tan_half: [f32; 2],
+    pub previous_z: [f32; 4],
+    pub reset: u32,
+    pub step: u32,
+    pub inv_full: [f32; 2],
+}
+
+impl RawConstants {
+    fn words(&self) -> [u32; 12] {
+        let [a, b, c, d] = self.previous_z.map(f32::to_bits);
+        let ([w, h], [x, y], [u, v]) = (self.size, self.tan_half.map(f32::to_bits), self.inv_full.map(f32::to_bits));
+        [w, h, x, y, a, b, c, d, self.reset, self.step, u, v]
+    }
+}
+
+/// Records the denoiser's inputs from the title's: radiance, hit distance, depth, motion vectors,
+/// normals with gloss, specular color and rays. The targets are left in `LAYOUT_SHADER_RESOURCE`.
+pub(super) fn prepare(
+    list: &HostList,
+    targets: &RawTargets,
+    constants: &RawConstants,
+    inputs: [&ID3D12Resource; 7],
+) -> Result<(), String> {
+    let host = crate::host::host().ok_or("no host device")?;
+    let made = made(&host.device, Program::Prepare)?;
+    let reads = inputs.map(|t| {
+        // SAFETY: a live resource.
+        let format = unsafe { t.GetDesc() }.Format;
+        // The title's color targets are made typeless.
+        Some((t, if format == DXGI_FORMAT_R8G8B8A8_TYPELESS { DXGI_FORMAT_R8G8B8A8_UNORM } else { format }))
+    });
+    let written = [&targets.depth, &targets.motion, &targets.normals, &targets.albedo, &targets.noisy];
+    let writes = written.map(|t| Some((t, if std::ptr::eq(t, &targets.depth) { DXGI_FORMAT_R32_FLOAT } else { FORMAT })));
+    let table = views(list, &host.device, &reads, &writes)?;
+    for t in written.into_iter().chain(inputs) {
+        list.keep(t);
+    }
+    let (to_uav, to_srv): (Vec<Texture>, Vec<Texture>) =
+        written.map(srv_to_uav_around).into_iter().map(|[a, b]| (a, b)).unzip();
+    record_textures(&list.list, &to_uav);
+    dispatch(list, made, table, constants.size, &constants.words());
+    record_textures(&list.list, &to_srv);
+    Ok(())
+}
+
+/// Records the denoised radiance into the title's own `radiance`, and leaves that in the layout it
+/// was found in.
+pub(super) fn compose(
+    list: &HostList,
+    targets: &RawTargets,
+    constants: &RawConstants,
+    rays: &ID3D12Resource,
+    (radiance, layout): (&ID3D12Resource, u32),
+    filtered_to_srv: Texture,
+) -> Result<(), String> {
+    let [to_uav, back] = crate::barriers::uav_around(radiance, layout);
+    let bound = crate::host::host().ok_or_else(|| "no host device".to_owned()).and_then(|host| {
+        let made = made(&host.device, Program::Compose)?;
+        let reads = [
+            Some((&targets.filtered, FORMAT)),
+            Some((&targets.noisy, FORMAT)),
+            Some((&targets.normals, FORMAT)),
+            Some((rays, DXGI_FORMAT_R32_UINT)),
+            Some((&targets.depth, DXGI_FORMAT_R32_FLOAT)),
+            None,
+            None,
+        ];
+        let table = views(list, &host.device, &reads, &[Some((radiance, DXGI_FORMAT_R11G11B10_FLOAT)), None, None, None, None])?;
+        Ok((made, table))
+    });
+    let (made, table) = match bound {
+        Ok(bound) => bound,
+        Err(why) => {
+            record_textures(&list.list, &[filtered_to_srv]);
+            return Err(why);
+        }
+    };
+    list.keep(&targets.filtered);
+    list.keep(radiance);
+    record_textures(&list.list, &[filtered_to_srv, to_uav]);
+    dispatch(list, made, table, constants.size, &constants.words());
+    record_textures(&list.list, &[back]);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn both_programs_compile_under_fxc() {
-        for program in [Program::Pack, Program::Encode] {
+        for program in [Program::Pack, Program::Encode, Program::Prepare, Program::Compose] {
             let code = crate::host::compile(&program.source(), windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("{program:?}: {e}"));
             assert!(!code.is_empty());

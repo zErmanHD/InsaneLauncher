@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.0.0
+
+- **Faster and cleaner reflections with FSR Ray Regeneration (Radeon RX 9000).** The denoiser now takes the traced reflections as they are, ahead of the game's own spatial filter. On an RX 9070 XT at 1440p Quality, standing still: 66 to about 75 fps. Ported from PengVIn (GPL-3.0-or-later). `LARP_RAYREGEN_RAW=0` turns it off.
+- **Frame data written straight into the card's memory on Radeon.** On by default on AMD cards with Resizable BAR; elsewhere the queued copies stay. In the same scene, together with the reflections: 81 to 83 fps. On an RTX 5080 it gained nothing, so it stays off on NVIDIA. `LARP_HEAP_DIRECT=0` or `1` sets it either way.
+- **Fewer hitches on processors with few cores.** A wait inside the game held its core without a pause; it now gives way. With the game held to 3 cores (6 threads), standing still: the longest frame of each 5 seconds fell from about 74 to 28 ms, with average fps unchanged. No change on 8 cores. `LARP_TITLE_WAIT_YIELD=0` turns it off.
+- **Exit Game in the pause menu.** A new row at the end of the game's own pause menu asks for confirmation, then ends the game cleanly; it is no longer in Insane's settings panel. Ported from PengVIn (GPL-3.0-or-later). `LARP_PAUSE_EXIT=0` leaves it out.
+- **A mod manager in the launcher.** Mods, Discover lists over 250 mods with search and categories, and installs, updates, repairs and removes them with what they need. Files come from each author, must match a signed list, and stay in Insane's folder; what they replace comes back when a mod is removed. Mods that bring programs (.exe) say so and ask first, mods with their own installer are linked instead, and adult ones are hidden until you confirm that you are 18. Most mods in the list are untested with Insane. Windows and Linux. The list is [aVIary](https://github.com/CrumbleCode/aVIary)'s (MIT).
+- **Achievement titles and descriptions without an OpenXBL key.** All 55 are built in, in English, in the launcher and in the game's notices. Secret ones stay hidden until you unlock them.
+- **Test builds clean up after themselves.** On Windows, the launcher removes the files that the test builds before 1.0.0 left beside it. Saves, settings, mods and anything else stay.
+- **Christmas decorations in the launcher.** A snowy Vice City night with lights along the top, from 1 December to 6 January. It holds still while the game runs. Turn it off in Settings, Launcher, Appearance.
+
+The engine changes were tested on Radeon RX 9070 XT cards, on Linux and Windows 11. This version has not yet run on an NVIDIA card: of the engine changes only the processor wait, the pause menu row and the achievement titles apply there. The mod manager was tried on Linux; on Windows only its build was checked.
+
 ## v0.9.10
 
 - **AMD Anti-Lag 2 no longer slows the game down with frame generation.** The pacer took the time from a frame's first piece to its last as the card's work, idle gaps included, and held the next frame back for it. It now paces by the time the card really works. On an RX 9070 XT with Windows 11, driving fast: about 23 ms a frame instead of 30, with more even frames than with Anti-Lag off. Radeon cards with Reflex / Anti-Lag 2 on; NVIDIA Reflex is unchanged.
